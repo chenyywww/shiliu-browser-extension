@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>拾流</title>
+<link rel="stylesheet" href="ui.css">
+</head>
+<body class="popup">
+<header>
+  <div class="brand">拾流 <span class="tag">原型</span></div>
+  <div id="page-title" class="page-title">正在读取当前网页…</div>
+</header>
+<main>
+  <p class="hint muted small">把鼠标移到视频上，点右上角的“下载”最直接；这里列出识别到的其他地址。</p>
+  <div id="notes"></div>
+  <ol id="candidates" class="candidates" aria-live="polite"></ol>
+  <button id="show-all" class="link" hidden></button>
+  <p id="empty" class="muted" hidden>还没发现视频。请先在网页上播放目标视频，几秒后再打开这里。</p>
+</main>
+<footer>
+  <button id="send-pc" class="secondary" title="在电脑上的拾流工作台打开，并填好当前网址">交给电脑上的拾流</button>
+  <span class="muted small">需先运行 start_web.cmd</span>
+</footer>
+<script src="popup.js"></script>
+</body>
+</html>

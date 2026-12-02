@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>拾流 · 下载任务</title>
+<link rel="stylesheet" href="ui.css">
+</head>
+<body class="downloader">
+<main>
+  <h1>下载任务</h1>
+  <p class="muted">保持这个标签页打开，任务会依次处理。文件保存到浏览器下载目录的“拾流”文件夹。</p>
+  <ol id="jobs" class="jobs" aria-live="polite"></ol>
+  <p id="empty" class="muted">暂无任务。在视频网页上点击扩展图标，选择要保存的视频。</p>
+</main>
+<script src="vendor/mux.min.js"></script>
+<script src="lib/hls.js"></script>
+<script src="lib/mp4.js"></script>
+<script src="downloader.js"></script>
+</body>
+</html>

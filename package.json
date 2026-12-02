@@ -1,0 +1,12 @@
+{
+  "name": "shiliu-browser-extension",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Download the video you are watching, entirely in the browser. Companion to shiliu-downloader.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "test": "node tests/module_check.mjs && node tests/lib_check.mjs",
+    "test:e2e": "python -X utf8 -m unittest discover -s tests -v"
+  }
+}

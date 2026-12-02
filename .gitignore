@@ -1,0 +1,16 @@
+# Dependencies and caches
+node_modules/
+__pycache__/
+*.pyc
+
+# Packaged builds and test leftovers
+*.zip
+*.crx
+*.pem
+shiliu_extension_*/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
