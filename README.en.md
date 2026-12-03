@@ -7,7 +7,7 @@ Detection, downloading, decryption and audio/video merging all happen inside the
 
 This is the companion extension to [shiliu-downloader](https://github.com/chenyywww/shiliu-downloader), developed and released separately. For sites the extension does not handle (such as YouTube), it hands the video over to the desktop app.
 
-> Version 0.2.0 targets Chrome / Edge (Manifest V3). A Safari port (including iOS) is planned.
+> Version 0.2.1 targets Chrome / Edge (Manifest V3). A Safari port (including iOS) is planned.
 
 ## Features
 
@@ -31,9 +31,9 @@ This is the companion extension to [shiliu-downloader](https://github.com/chenyy
 | HLS with separate audio | Both tracks downloaded, then merged | Real sites |
 | X / Twitter | MP4 variants from post data, matched by the media id in the poster image | Real site |
 | Bilibili | Playback data (`__playinfo__` or the `playurl` API); byte-range reads; backup servers on refusal | Real site |
-| Douyin | Work data matched by work id | Constructed test data only |
+| Douyin | Work data matched by work id | Real site (logged out) |
 | YouTube | Hand-off to desktop shiliu (yt-dlp) | Simulated locally |
-| Standard `.mpd` DASH | Parse the manifest, pick top video (H.264 first) and best audio, merge into one MP4 | Five locally generated layouts |
+| Standard `.mpd` DASH | Parse the manifest, pick top video (H.264 first) and best audio, merge into one MP4 | Real samples in the dash.js player, plus five local layouts |
 | Live streams, DRM, multi-Period MPDs, WebM-only MPDs | Not supported | — |
 
 ## Install (developer mode)

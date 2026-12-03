@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "拾流 · 网页视频保存（原型）",
   "short_name": "拾流",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "在正在观看的网页中识别视频，保存到本机；无法处理时交给电脑上的拾流。",
   "minimum_chrome_version": "116",
   "permissions": ["storage", "downloads", "webRequest", "declarativeNetRequestWithHostAccess"],

@@ -1,5 +1,11 @@
 # 更新记录
 
+## 0.2.1 · 2026-12-04
+
+- 修复：遇到 64 位版本的视频头信息（`mvhd` 第 1 版）时，合并音视频会报错"Offset is outside the bounds of the DataView"。原因是 `next_track_ID` 的位置算错了 4 个字节。真实网站 Envivio 的 DASH 示例会触发这个问题；FFmpeg、mux.js 和 B站输出的都是第 0 版，所以之前的测试都没发现。
+- 新增回归检查：构造第 1 版的 `mvhd`、`tkhd`、`mdhd` 头信息，验证合并结果。
+- 在真实网站上测试通过：w3schools 普通 MP4、hls.js 播放器播放的 AES-128 HLS、dash.js 播放器播放的两个 MPD（Shaka、Envivio 1080p）、B站、抖音，以及 YouTube 交给电脑。
+
 ## 0.2.0 · 2026-12-04
 
 - 新增标准 DASH（`.mpd`）下载：支持分段模板（含时间线和按编号两种）、分段列表（含按字节范围切分的单文件）和单文件（`SegmentBase`）；画面和声音合并成一个 MP4；只有视频轨的 MPD 也能下载。

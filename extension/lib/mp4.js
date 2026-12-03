@@ -166,7 +166,9 @@
     });
     const mvhd = video.mvhd.slice();
     const mvhdView = viewOf(mvhd);
-    mvhdView.setUint32(8 + (mvhdView.getUint8(8) === 1 ? 112 : 96), next);
+    // next_track_ID is the last field: after version/flags, times, rate, volume,
+    // reserved, matrix and pre_defined. v0 box: 108 bytes; v1 (64-bit times): 120.
+    mvhdView.setUint32(8 + (mvhdView.getUint8(8) === 1 ? 108 : 96), next);
     const moov = makeBox("moov", [mvhd, ...video.traks, ...traks, makeBox("mvex", [...video.trexs, ...trexs]), ...video.others]);
     const init = video.ftyp ? new Uint8Array(video.ftyp.length + moov.length) : moov;
     if (video.ftyp) { init.set(video.ftyp, 0); init.set(moov, video.ftyp.length); }

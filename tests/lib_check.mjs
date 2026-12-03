@@ -213,6 +213,48 @@ check("setDuration fills unknown mvhd/tkhd/mdhd durations", () => {
   assert.equal(view.getUint32(find("mdhd") + 8 + 4 + 12), 540000);
 });
 
+check("mergeInit handles version-1 (64-bit) mvhd/tkhd/mdhd headers", () => {
+  // Envivio-style init: 120-byte mvhd v1; next_track_ID is its last 4 bytes.
+  const box = (type, ...parts) => {
+    const size = 8 + parts.reduce((n, p) => n + p.length, 0);
+    const out = new Uint8Array(size);
+    new DataView(out.buffer).setUint32(0, size);
+    out.set([...type].map((c) => c.charCodeAt(0)), 4);
+    let o = 8;
+    for (const p of parts) { out.set(p, o); o += p.length; }
+    return out;
+  };
+  const fields = (version, layout) => { // layout: [[bytes, value], ...] after version/flags
+    const size = 4 + layout.reduce((n, [b]) => n + b, 0);
+    const out = new Uint8Array(size);
+    const view = new DataView(out.buffer);
+    view.setUint8(0, version);
+    let o = 4;
+    for (const [bytes, value] of layout) {
+      if (bytes === 8) view.setBigUint64(o, BigInt(value));
+      else if (bytes === 4) view.setUint32(o, value);
+      o += bytes;
+    }
+    return out;
+  };
+  const init = (id, scale) => {
+    const mvhd = box("mvhd", fields(1, [[8, 0], [8, 0], [4, 90000], [8, 0], [4, 0x10000], [2, 0], [10, 0], [36, 0], [24, 0], [4, id + 1]]));
+    const tkhd = box("tkhd", fields(1, [[8, 0], [8, 0], [4, id], [4, 0], [8, 0], [8, 0], [2, 0], [2, 0], [2, 0], [2, 0], [36, 0], [4, 0], [4, 0]]));
+    const mdhd = box("mdhd", fields(1, [[8, 0], [8, 0], [4, scale], [8, 0], [2, 0], [2, 0]]));
+    const trex = box("trex", fields(0, [[4, id], [4, 1], [4, 0], [4, 0], [4, 0]]));
+    return box("moov", mvhd, box("trak", tkhd, box("mdia", mdhd)), box("mvex", trex));
+  };
+  assert.equal(init(257, 90000).subarray(8, 8 + 120).length, 120);
+  const {init: merged, audioMap} = MP4.mergeInit(init(257, 90000), init(257, 48000));
+  assert.deepEqual([...audioMap.entries()], [[257, 258]]);
+  const parsed = MP4.parseInit(merged);
+  assert.deepEqual(Array.from(parsed.ids), [257, 258]);
+  const view = new DataView(parsed.mvhd.buffer, parsed.mvhd.byteOffset);
+  assert.equal(parsed.mvhd.length, 120);
+  assert.equal(view.getUint32(116), 259);
+  assert.deepEqual([...MP4.trackTimescales(merged).entries()], [[257, 90000], [258, 48000]]);
+});
+
 let failed = 0;
 for (const [name, fn] of checks) {
   try { fn(); console.log("ok   " + name); }
