@@ -209,6 +209,27 @@ class Sink {
   }
 }
 
+// Progress on the extension icon of the tab the video came from.
+const badgeState = new Map(); // job id -> last text sent
+function badge(job, text, color) {
+  if (!Number.isInteger(job.tabId) || badgeState.get(job.id) === text) return;
+  badgeState.set(job.id, text);
+  chrome.runtime.sendMessage({type: "badge", tabId: job.tabId, text, color}).catch(() => {});
+}
+function badgeDone(job, delay) {
+  badgeState.delete(job.id);
+  if (!Number.isInteger(job.tabId)) return;
+  setTimeout(() => chrome.runtime.sendMessage({type: "badge", tabId: job.tabId, done: true}).catch(() => {}), delay);
+}
+
+function notify(job, ok, text) {
+  chrome.notifications.create(`shiliu:${job.id}`, {
+    type: "basic", iconUrl: "icons/icon128.png",
+    title: ok ? "下载完成" : "下载未成功",
+    message: `${job.title || hostOf(job.pageUrl) || "视频"}\n${text}`.slice(0, 300),
+  }).catch(() => {});
+}
+
 class Meter {
   constructor(job) { this.job = job; this.received = 0; this.started = performance.now(); this.lastDraw = 0; }
   add(count) { this.received += count; this.draw(); }
@@ -218,6 +239,8 @@ class Meter {
     this.lastDraw = now;
     const seconds = (now - this.started) / 1000;
     this.job.progress = {...this.job.progress, ...extra, received: this.received, speed: seconds > 1 ? this.received / seconds : 0};
+    const fraction = this.job.progress.fraction;
+    if (Number.isFinite(fraction)) badge(this.job, `${Math.min(99, Math.floor(fraction * 100))}%`);
     render();
   }
 }
@@ -274,8 +297,12 @@ async function downloadHls(job, signal) {
   let url = job.url;
   let rows = HLS.lines(await fetchText(url, signal));
   if (rows[0] !== "#EXTM3U") throw new Error("地址返回的不是 HLS 播放清单，可能已过期。请刷新视频页面后重试。");
-  const variant = HLS.selectVariant(url, rows);
+  const variant = HLS.selectVariant(url, rows, job.choice || null);
   const label = variant && variant.width ? ` · ${variant.width}×${variant.height}` : "";
+  if (job.audioOnly) {
+    if (!variant?.audio) throw new Error("这个视频的声音没有单独的音轨，暂时不能只下载音频。");
+    return downloadHlsAudio(job, signal, variant.audio, meter, decrypt);
+  }
   if (variant?.audio) return downloadSeparateTracks(job, signal, variant, label, meter, decrypt);
   if (variant) {
     url = variant.url;
@@ -291,9 +318,11 @@ async function downloadHls(job, signal) {
   const raw = new Sink();
   const transmux = fmp4 ? null : new muxjs.mp4.Transmuxer({remux: true});
   let muxed = null; // null = undecided, true = mux.js output, false = raw TS
+  let outputType = "";
   if (transmux) {
     transmux.on("data", (segment) => {
       if (!head) head = new Uint8Array(segment.initSegment);
+      outputType = segment.type;
       sink.push(new Uint8Array(segment.data));
     });
   }
@@ -309,7 +338,8 @@ async function downloadHls(job, signal) {
         const before = sink.size;
         transmux.push(data);
         transmux.flush();
-        if (muxed === null) muxed = sink.size > before;
+        // Audio alone from a segment that has video: mux.js can't read that video (e.g. H.265).
+        if (muxed === null) muxed = sink.size > before && !(outputType === "audio" && HLS.tsHasVideo(data));
       }
     },
   });
@@ -318,11 +348,38 @@ async function downloadHls(job, signal) {
   if (fmp4 || muxed) {
     if (!head) throw new Error("没有生成视频头信息，无法封装 MP4。");
     MP4.setDuration(head, plan.duration);
+    if (!MP4.trackKinds(head).includes("vide")) {
+      // A playlist with sound only (e.g. a separate audio track): say so instead of a picture-less .mp4.
+      return {blob: sink.blob(head, "audio/mp4"), ext: ".m4a", duration: plan.duration, verify: true,
+        note: "这个地址只有声音，没有画面，已保存为 .m4a。要下载完整视频，请在视频上点“下载”，或在弹窗里选择 master 清单。"};
+    }
     return {blob: sink.blob(head, "video/mp4"), ext: ".mp4", duration: plan.duration, verify: true};
   }
   // mux.js could not read these streams (e.g. HEVC); keep the original TS.
   return {blob: raw.blob(null, "video/mp2t"), ext: ".ts", duration: plan.duration, verify: false,
     note: "此视频的编码无法在浏览器内转成 MP4，已保存为 TS 文件（VLC、PotPlayer 可播放）。"};
+}
+
+async function downloadHlsAudio(job, signal, audioUrl, meter, decrypt) {
+  const plan = HLS.mediaEntries(HLS.lines(await fetchText(audioUrl, signal)), audioUrl);
+  const total = plan.entries.length;
+  await update(job, {message: `仅音频 · ${total} 段`, expectedDuration: plan.duration}, false);
+  const reader = await trackReader(plan, "音轨", signal);
+  const sink = new Sink();
+  const writer = soloWriter(sink);
+  let done = 0;
+  await fetchOrdered(plan.entries, {
+    signal, decrypt, meter,
+    progress: () => { done++; meter.draw(false, {fraction: done / total, detail: `${done}/${total} 段`}); },
+    deliver: (data, index) => {
+      const fragment = reader.fragment(data, index);
+      if (!fragment) return;
+      writer.onInit(reader.init());
+      writer.onFragment(fragment);
+    },
+  });
+  meter.draw(true, {fraction: 1});
+  return audioResult(sink, writer, plan.duration);
 }
 
 // One track of a separate-audio stream as fMP4 fragments: native segments
@@ -358,6 +415,28 @@ async function trackReader(plan, name, signal) {
       return {start: starts[index], bytes, source: 0};
     },
   };
+}
+
+// One track on its own (video-only MPD, or audio only): fragments renumbered,
+// per-file indexes dropped.
+function soloWriter(sink) {
+  const sequence = {next: 1};
+  let init = null;
+  return {
+    onInit: (bytes) => { if (!init) init = bytes; },
+    onFragment: (fragment) => {
+      const result = MP4.rewriteFragment(fragment.bytes, {sequence, outOffset: init.length + sink.size, sourceOffset: fragment.source});
+      for (const part of result.parts) sink.push(part);
+    },
+    init: () => init,
+  };
+}
+
+function audioResult(sink, writer, duration) {
+  const init = writer.init();
+  if (!init) throw new Error("音轨没有可用的数据。");
+  MP4.setDuration(init, duration);
+  return {blob: sink.blob(init, "audio/mp4"), ext: ".m4a", duration, verify: true};
 }
 
 // Writes video fragments in order, slotting in each audio fragment before the
@@ -413,9 +492,17 @@ async function downloadSeparateTracks(job, signal, variant, label, meter, decryp
   const video = await trackReader(videoPlan, "视频", signal);
   const sink = new Sink();
   const writer = interleaver(sink, audioFragments, audio.init());
+  let checked = false;
   await fetchOrdered(videoPlan.entries, {signal, decrypt, meter, progress, deliver: (data, index) => {
     const fragment = video.fragment(data, index);
-    if (fragment) writer.video(fragment, video.init());
+    if (!fragment) return;
+    if (!checked) {
+      checked = true;
+      if (!MP4.trackKinds(video.init()).includes("vide")) {
+        throw new Error("视频轨的编码（可能是 H.265）无法在浏览器内处理。可以交给电脑上的拾流。");
+      }
+    }
+    writer.video(fragment, video.init());
   }});
   const init = writer.finish();
   meter.draw(true, {fraction: 1, detail: `${total}/${total} 段`});
@@ -537,8 +624,17 @@ async function readTrack(track, signal, meter, totalLength, {onInit, onFragment}
 
 async function downloadSplit(job, signal) {
   const meter = new Meter(job);
-  await update(job, {message: "下载视频轨和音轨"}, false);
   const chunk = await rangeChunkSize();
+  if (job.audioOnly) {
+    await update(job, {message: "仅音频"}, false);
+    const track = await openRanged([job.audioUrl, ...(job.audioBackupUrls || [])], signal, meter, chunk);
+    const sink = new Sink();
+    const writer = soloWriter(sink);
+    await readTrack(track, signal, meter, track.total, writer);
+    meter.draw(true, {fraction: 1});
+    return audioResult(sink, writer, job.expectedDuration || 0);
+  }
+  await update(job, {message: `下载视频轨和音轨${job.qualityLabel ? " · " + job.qualityLabel : ""}`}, false);
   const videoUrls = [job.url, ...(job.backupUrls || [])];
   const audioUrls = [job.audioUrl, ...(job.audioBackupUrls || [])];
   // First chunk of each: learns both sizes for progress. Audio is read fully, then video streams.
@@ -607,7 +703,15 @@ async function downloadDash(job, signal) {
   const meter = new Meter(job);
   await update(job, {message: "读取 MPD 清单"}, false);
   const mpd = DASH.parseMPD(await fetchText(job.url, signal), job.url);
-  const {video, audio} = DASH.pickTracks(mpd);
+  const {video, audio} = DASH.pickTracks(mpd, job.audioOnly ? {audioOnly: true} : job.choice || null);
+  if (!video) {
+    await update(job, {message: "DASH · 仅音频", expectedDuration: mpd.duration}, false);
+    const sink = new Sink();
+    const writer = soloWriter(sink);
+    await readDashTrack(audio, signal, meter, (f) => meter.draw(false, {fraction: Math.min(0.999, f)}), writer);
+    meter.draw(true, {fraction: 1});
+    return audioResult(sink, writer, mpd.duration);
+  }
   const label = video.height ? ` · ${video.height}p` : "";
   await update(job, {message: `DASH${label}${audio ? " · 视频 + 音轨" : " · 仅视频"}`, expectedDuration: mpd.duration}, false);
   // Audio is small and read first; its share of the progress bar is small too.
@@ -633,14 +737,9 @@ async function downloadDash(job, signal) {
     init = writer.finish();
   } else {
     // Video only: copy fragments, renumbered, without per-file indexes.
-    const sequence = {next: 1};
-    await readDashTrack(video, signal, meter, draw(0, 1), {
-      onInit: (bytes) => { init = bytes; },
-      onFragment: (fragment) => {
-        const result = MP4.rewriteFragment(fragment.bytes, {sequence, outOffset: init.length + sink.size, sourceOffset: fragment.source});
-        for (const part of result.parts) sink.push(part);
-      },
-    });
+    const writer = soloWriter(sink);
+    await readDashTrack(video, signal, meter, draw(0, 1), writer);
+    init = writer.init();
     if (!init) throw new Error("视频轨没有可用的数据。");
   }
   meter.draw(true, {fraction: 1});
@@ -778,6 +877,7 @@ async function runJob(job) {
   const controller = new AbortController();
   controllers.set(job.id, controller);
   await update(job, {status: "running", message: "准备", error: "", progress: {fraction: 0}});
+  badge(job, "0%");
   try {
     await applyHeaderRule(job);
     const run = {hls: downloadHls, split: downloadSplit, dash: downloadDash}[job.kind] || downloadFile;
@@ -800,9 +900,19 @@ async function runJob(job) {
     await update(job, {message: "保存文件"}, false);
     const saved = await saveBlob(result.blob, filename);
     await update(job, {status: "done", output: saved.filename, downloadId: saved.id, message: result.note || "", size: result.blob.size});
+    badge(job, "✓", "#1f7a5c");
+    badgeDone(job, 8000);
+    notify(job, true, `已保存：${saved.filename.split(/[\\/]/).pop()}（点击打开所在文件夹）`);
   } catch (error) {
-    if (controller.signal.aborted) await update(job, {status: "cancelled", message: "已取消"});
-    else await update(job, {status: "failed", error: error.message || String(error)});
+    if (controller.signal.aborted) {
+      await update(job, {status: "cancelled", message: "已取消"});
+      badgeDone(job, 0);
+    } else {
+      await update(job, {status: "failed", error: error.message || String(error)});
+      badge(job, "!", "#b4232c");
+      badgeDone(job, 8000);
+      notify(job, false, error.message || String(error));
+    }
   } finally {
     controllers.delete(job.id);
     wholeFiles.clear();

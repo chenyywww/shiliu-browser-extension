@@ -16,9 +16,10 @@ const SELF_ORIGIN = new URL(DOWNLOADER).origin;
 const states = new Map();
 const saveTimers = new Map();
 const referers = new Map(); // media URL -> Referer the page actually sent ("" = none)
+const busyTabs = new Set(); // tabs whose badge shows download progress
 
 function emptyState() {
-  return {candidates: {}, videos: {}, order: 0, title: ""};
+  return {candidates: {}, videos: {}, order: 0, title: "", trackOf: {}};
 }
 
 function load(tabId) {
@@ -29,14 +30,20 @@ function load(tabId) {
   return states.get(tabId);
 }
 
+function showCount(tabId, state) {
+  const count = Object.values(state.candidates).filter((item) => !item.trackOnly).length;
+  chrome.action.setBadgeBackgroundColor({tabId, color: "#5f6b85"}).catch(() => {});
+  chrome.action.setBadgeText({tabId, text: count ? (count > 9 ? "9+" : String(count)) : ""}).catch(() => {});
+}
+
 function save(tabId) {
   clearTimeout(saveTimers.get(tabId));
   saveTimers.set(tabId, setTimeout(async () => {
     saveTimers.delete(tabId);
     const state = await load(tabId);
     await chrome.storage.session.set({[`tab:${tabId}`]: state}).catch(() => {});
-    const count = Object.keys(state.candidates).length;
-    chrome.action.setBadgeText({tabId, text: count ? (count > 9 ? "9+" : String(count)) : ""}).catch(() => {});
+    // While this tab has a download running, its badge shows progress instead.
+    if (!busyTabs.has(tabId)) showCount(tabId, state);
   }, 400));
 }
 
@@ -58,6 +65,9 @@ async function addCandidate(tabId, raw, frame, exactFrame = true) {
   if (raw.kind === "split" && !(typeof raw.audioUrl === "string" && /^https?:\/\//i.test(raw.audioUrl) && raw.audioUrl.length < 8192)) return;
   const state = await load(tabId);
   const old = state.candidates[raw.url];
+  // A file a page script fetched from the folder of a captured playlist is one of
+  // its segments (live ad streams add one every few seconds), not a video.
+  if (!old && raw.kind === "file" && raw.xhr && segmentOfStream(state, raw.url)) return;
   const item = old ? {...old} : {url: raw.url, kind: raw.kind, frame, order: state.order++, source: raw.source};
   if (old && (SOURCE_PRIORITY[raw.source] || 0) > (SOURCE_PRIORITY[old.source] || 0)) item.source = raw.source;
   if (raw.kind === "split") item.audioUrl = raw.audioUrl;
@@ -70,19 +80,75 @@ async function addCandidate(tabId, raw, frame, exactFrame = true) {
   }
   // Content scripts know their exact frame; network events sometimes only know the origin.
   if (frame && (exactFrame || !item.frame)) item.frame = frame;
+  const variants = cleanVariants(raw.variants) || hlsVariants(raw.manifest);
+  if (variants && variants.length > 1) item.variants = variants;
+  if (raw.audioOnly || raw.manifest?.variants?.some?.((v) => v && v.audio)) item.audioOnly = true;
   if (raw.manifest && typeof raw.manifest === "object") {
     const {master, vod, duration, valid} = raw.manifest;
     const children = Array.isArray(raw.manifest.children) ? raw.manifest.children.slice(0, 20) : [];
     item.manifest = {master: !!master, vod: !!vod, duration: Number(duration) || 0, valid: !!valid, children};
+    // A master's separate audio/subtitle playlists are parts of it: never offered as a video.
+    state.trackOf ||= {};
+    for (const track of Array.isArray(raw.manifest.tracks) ? raw.manifest.tracks.slice(0, 20) : []) {
+      if (!track || !httpUrl(track.url)) continue;
+      const type = track.type === "SUBTITLES" ? "subtitles" : "audio";
+      state.trackOf[track.url] = type;
+      if (state.candidates[track.url]) state.candidates[track.url].trackOnly = type;
+    }
+    const known = Object.keys(state.trackOf);
+    for (const url of known.slice(0, Math.max(0, known.length - 200))) delete state.trackOf[url];
   }
+  if (state.trackOf?.[raw.url]) item.trackOnly = state.trackOf[raw.url];
   if (referers.has(raw.url)) item.referer = referers.get(raw.url);
   state.candidates[raw.url] = item;
   const urls = Object.keys(state.candidates);
   if (urls.length > MAX_CANDIDATES) {
-    urls.sort((a, b) => state.candidates[a].order - state.candidates[b].order);
+    // Drop network files first, oldest first; playlists and site data are kept longest.
+    const keep = (c) => (c.kind === "file" && c.source === "network" ? 0 : 1);
+    urls.sort((a, b) => (keep(state.candidates[a]) - keep(state.candidates[b])) || (state.candidates[a].order - state.candidates[b].order));
     for (const url of urls.slice(0, urls.length - MAX_CANDIDATES)) delete state.candidates[url];
   }
   save(tabId);
+}
+
+function segmentOfStream(state, url) {
+  const folder = (value) => { try { const u = new URL(value); return u.host + u.pathname.slice(0, u.pathname.lastIndexOf("/") + 1); } catch { return null; } };
+  const own = folder(url);
+  return Boolean(own) && Object.values(state.candidates).some((item) => (item.kind === "hls" || item.kind === "dash") && folder(item.url) === own);
+}
+
+// Versions offered in the quality menu: from site data, or an HLS master.
+const httpUrl = (url) => typeof url === "string" && /^https?:\/\//i.test(url) && url.length < 8192;
+
+function cleanVariants(list) {
+  if (!Array.isArray(list) || !list.length) return null;
+  return list.slice(0, 20).filter((v) => v && typeof v.key === "string" && v.key.length < 8192).map((v) => ({
+    key: v.key, label: String(v.label || "").slice(0, 40), height: Number(v.height) || 0, bitrate: Number(v.bitrate) || 0,
+    ...(httpUrl(v.url) ? {url: v.url} : {}),
+    ...(Array.isArray(v.backupUrls) ? {backupUrls: v.backupUrls.filter(httpUrl).slice(0, 3)} : {}),
+  }));
+}
+
+function hlsVariants(manifest) {
+  const list = Array.isArray(manifest?.variants) ? manifest.variants.slice(0, 20) : [];
+  const perHeight = new Map();
+  for (const v of list) perHeight.set(v.height, (perHeight.get(v.height) || 0) + 1);
+  return list.map((v) => {
+    const height = Number(v.height) || 0;
+    const bitrate = Number(v.bandwidth) || 0;
+    const mbps = `${(bitrate / 1e6).toFixed(1)} Mbps`;
+    // A version with only audio codecs (no resolution) is an audio-only stream.
+    const audioCodecs = typeof v.codecs === "string" && v.codecs && v.codecs.split(",").every((c) => /^(mp4a|ac-3|ec-3|opus|flac)/i.test(c.trim()));
+    const label = height ? (perHeight.get(height) > 1 ? `${height}p · ${mbps}` : `${height}p`) : audioCodecs ? `仅音频 · ${mbps}` : mbps;
+    return {key: `h${height}-${bitrate}`, label, height, bitrate};
+  });
+}
+
+function optionsFor(item) {
+  const options = (item.variants || []).map((v, index) => ({key: v.key, label: v.label + (index === 0 ? "（最高）" : "")}));
+  if (!options.length) options.push({key: "", label: "最高画质"});
+  if (item.audioOnly) options.push({key: "audio", label: "仅音频（m4a）"});
+  return options;
 }
 
 // ---- network observation ------------------------------------------------
@@ -119,18 +185,31 @@ chrome.webRequest.onSendHeaders.addListener((details) => {
 
 chrome.webRequest.onHeadersReceived.addListener((details) => {
   if (fromSelf(details) || (details.statusCode !== 200 && details.statusCode !== 206)) return;
+  // A page script reading a file by byte range is a player assembling one
+  // track of a stream (MSE), not a whole video: listing it only offers a
+  // partial, single-track file. <video src> playback has type "media".
+  if (details.type === "xmlhttprequest" && details.statusCode === 206 && !/\.(?:m3u8|mpd)(?:[?#]|$)/i.test(details.url)) return;
   const headers = Object.fromEntries((details.responseHeaders || []).map((h) => [h.name.toLowerCase(), h.value || ""]));
   const mime = (headers["content-type"] || "").toLowerCase();
   const kind = classify(details.url, mime);
   if (!kind) return;
   const total = (headers["content-range"] || "").match(/\/(\d+)$/);
   const size = total ? Number(total[1]) : (details.statusCode === 200 ? Number(headers["content-length"]) || 0 : 0);
-  const report = (frame) => addCandidate(details.tabId, {url: details.url, kind, source: "network", size, mime},
+  const report = (frame) => addCandidate(details.tabId, {url: details.url, kind, source: "network", size, mime, xhr: details.type === "xmlhttprequest"},
     frame, Boolean(details.documentUrl));
   if (details.documentUrl) report(details.documentUrl);
   else if (details.frameId === 0) chrome.tabs.get(details.tabId).then((tab) => report(tab.url), () => report(details.initiator || ""));
   else report(details.initiator || "");
 }, {urls: ["<all_urls>"], types: ["media", "xmlhttprequest", "other"]}, ["responseHeaders"]);
+
+// A finished-download notification opens the file's folder.
+chrome.notifications.onClicked.addListener(async (id) => {
+  const match = /^shiliu:(.+)$/.exec(id);
+  if (!match) return;
+  const job = (await chrome.storage.session.get(`job:${match[1]}`))[`job:${match[1]}`];
+  if (job?.downloadId) chrome.downloads.show(job.downloadId);
+  chrome.notifications.clear(id);
+});
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   states.delete(tabId);
@@ -152,26 +231,37 @@ async function openDownloader() {
 // Site name suffixes are noise in a file name.
 const cleanTitle = (title) => title.replace(/_哔哩哔哩_bilibili$|\s*[-–|]\s*(YouTube|哔哩哔哩|bilibili)$/i, "").trim();
 
-async function queueItem(tabId, item) {
+async function queueItem(tabId, item, choice = "") {
   const tab = await chrome.tabs.get(tabId);
   const id = crypto.randomUUID();
   const job = {
     id, url: item.url, audioUrl: item.audioUrl || null, kind: item.kind, frame: item.frame || tab.url, pageUrl: tab.url,
-    backupUrls: item.backupUrls || [], audioBackupUrls: item.audioBackupUrls || [],
+    backupUrls: item.backupUrls || [], audioBackupUrls: item.audioBackupUrls || [], tabId,
     referer: Object.prototype.hasOwnProperty.call(item, "referer") ? item.referer : null,
     title: cleanTitle(item.title || tab.title || ""), expectedDuration: item.manifest?.duration || item.duration || 0,
     status: "queued", created: Date.now(),
   };
+  if (choice === "audio") {
+    if (!item.audioOnly) throw new Error("这个视频的声音没有单独提供，暂时不能只下载音频。");
+    job.audioOnly = true;
+  } else if (choice) {
+    const variant = (item.variants || []).find((v) => v.key === choice);
+    if (variant) {
+      if (variant.url) { job.url = variant.url; job.backupUrls = variant.backupUrls || []; }
+      job.choice = {height: variant.height || 0, bandwidth: variant.bitrate || 0};
+      job.qualityLabel = variant.label;
+    }
+  }
   await chrome.storage.session.set({[`job:${id}`]: job});
   await openDownloader();
   return id;
 }
 
-async function queueDownload(tabId, url) {
+async function queueDownload(tabId, url, choice) {
   const state = await load(tabId);
   const item = state.candidates[url];
   if (!item) throw new Error("这个候选已失效，请刷新页面后重试。");
-  return queueItem(tabId, item);
+  return queueItem(tabId, item, choice);
 }
 
 const durationClose = (a, b) => a > 0 && b > 0 && Math.abs(a - b) <= Math.max(2, b * 0.01);
@@ -295,9 +385,22 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     pickForVideo(tabId, frame, video)
       .then((item) => {
         if (!item) throw new Error(NOT_FOUND);
-        return queueItem(tabId, item);
+        return queueItem(tabId, item, typeof message.choice === "string" ? message.choice : "");
       })
       .then((id) => reply({ok: true, id}), (error) => reply({ok: false, error: error.message}));
+    return true;
+  }
+  // The quality menu on a video: versions of the media that button would download.
+  if (message?.type === "videoOptions" && tabId >= 0 && sender.origin !== SELF_ORIGIN) {
+    const frame = typeof message.frame === "string" ? message.frame : sender.url;
+    const video = cleanVideo(message.video);
+    if (video.youtubeUrl || pageIdentity(frame)?.site === "youtube") {
+      reply({ok: true, youtube: true, options: []});
+      return false;
+    }
+    pickForVideo(tabId, frame, video)
+      .then((item) => (item ? reply({ok: true, options: optionsFor(item)}) : reply({ok: false, error: NOT_FOUND})),
+        (error) => reply({ok: false, error: error.message}));
     return true;
   }
   if (message?.type === "sendToPc" && tabId >= 0) {
@@ -309,17 +412,31 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   }
   // Popup / downloader requests come from extension pages only.
   if (sender.origin !== SELF_ORIGIN) return false;
+  // Download progress on the source tab's badge (sent by the download page).
+  if (message?.type === "badge" && Number.isInteger(message.tabId)) {
+    const {tabId: target, text, color} = message;
+    if (message.done) {
+      busyTabs.delete(target);
+      load(target).then((state) => showCount(target, state));
+    } else {
+      busyTabs.add(target);
+      chrome.action.setBadgeBackgroundColor({tabId: target, color: color || "#2f5bd3"}).catch(() => {});
+      chrome.action.setBadgeText({tabId: target, text: String(text || "").slice(0, 4)}).catch(() => {});
+    }
+    return false;
+  }
   if (message?.type === "list") {
     (async () => {
       const tab = await chrome.tabs.get(message.tabId);
       const state = await load(message.tabId);
       const ranked = rankCandidates(Object.values(state.candidates), state.videos, tab.url);
+      ranked.items = ranked.items.map((item) => ({...item, options: optionsFor(item)}));
       reply({ok: true, pageUrl: tab.url, title: tab.title || state.title, ...ranked});
     })().catch((error) => reply({ok: false, error: error.message}));
     return true;
   }
   if (message?.type === "download") {
-    queueDownload(message.tabId, message.url)
+    queueDownload(message.tabId, message.url, typeof message.choice === "string" ? message.choice : "")
       .then((id) => reply({ok: true, id}), (error) => reply({ok: false, error: error.message}));
     return true;
   }

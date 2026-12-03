@@ -187,8 +187,30 @@
   const codecRank = (codecs) => (/^avc/i.test(codecs) ? 0 : /^(hev1|hvc1)/i.test(codecs) ? 1 : /^av01/i.test(codecs) ? 2 : 3);
   const isMp4 = (rep) => /mp4/i.test(rep.mimeType || "") || /^(avc|hev1|hvc1|av01|mp4a|ec-3|ac-3)/i.test(rep.codecs || "");
 
+  function playableTracks(mpd) {
+    const all = mpd.adaptations.flatMap((a) => a.representations.map((rep) => ({...rep, contentType: rep.contentType || a.contentType})));
+    const videos = all.filter((rep) => rep.contentType === "video" && !rep.drm && isMp4(rep))
+      .sort((a, b) => (b.height - a.height) || (codecRank(a.codecs) - codecRank(b.codecs)) || (b.bandwidth - a.bandwidth));
+    const audio = all.filter((rep) => rep.contentType === "audio" && !rep.drm && isMp4(rep))
+      .sort((a, b) => (/^mp4a/i.test(b.codecs) - /^mp4a/i.test(a.codecs)) || (b.bandwidth - a.bandwidth))[0] || null;
+    return {all, videos, audio};
+  }
+
+  // One menu entry per height (its preferred codec), and whether audio alone can be saved.
+  function qualityOptions(mpd) {
+    if (mpd.live || mpd.periods > 1) return {variants: [], audio: false};
+    const {videos, audio} = playableTracks(mpd);
+    const variants = [];
+    for (const rep of videos) {
+      if (variants.some((v) => v.height === rep.height)) continue;
+      variants.push({key: `h${rep.height}`, label: rep.height ? `${rep.height}p` : "视频", height: rep.height, bitrate: rep.bandwidth});
+    }
+    return {variants: variants.length > 1 ? variants : [], audio: Boolean(audio)};
+  }
+
   // Best video (height, codec, bandwidth) and best audio for one merged MP4.
-  function pickTracks(mpd) {
+  // `choice`: {height, bandwidth} picks that version; {audioOnly: true} only the audio.
+  function pickTracks(mpd, choice = null) {
     if (mpd.live) throw new Error("这是直播的 MPD 清单，扩展只处理已录制完成的视频。");
     if (mpd.periods > 1) throw new Error("这个 MPD 由多个片段（Period）组成，扩展暂不支持。可以交给电脑上的拾流。");
     const all = mpd.adaptations.flatMap((a) => a.representations.map((rep) => ({...rep, contentType: rep.contentType || a.contentType})));
@@ -198,11 +220,16 @@
     if (!playable.length) throw new Error("这个视频受 DRM 版权保护，无法下载。");
     const mp4 = playable.filter(isMp4);
     if (!mp4.length) throw new Error("这个 MPD 只有 WebM 等格式，扩展暂时只能合并 MP4。可以交给电脑上的拾流。");
-    const video = mp4.sort((a, b) => (b.height - a.height) || (codecRank(a.codecs) - codecRank(b.codecs)) || (b.bandwidth - a.bandwidth))[0];
-    const audio = all.filter((rep) => rep.contentType === "audio" && !rep.drm && isMp4(rep))
-      .sort((a, b) => (/^mp4a/i.test(b.codecs) - /^mp4a/i.test(a.codecs)) || (b.bandwidth - a.bandwidth))[0] || null;
+    const {audio} = playableTracks(mpd);
+    if (choice?.audioOnly) {
+      if (!audio) throw new Error("这个 MPD 没有单独的音轨，无法只下载音频。");
+      return {video: null, audio};
+    }
+    const sorted = mp4.sort((a, b) => (b.height - a.height) || (codecRank(a.codecs) - codecRank(b.codecs)) || (b.bandwidth - a.bandwidth));
+    const video = (choice?.height && (sorted.find((rep) => rep.height === choice.height) ||
+      sorted.find((rep) => rep.height && rep.height <= choice.height))) || sorted[0];
     return {video, audio};
   }
 
-  globalThis.ShiliuDASH = {parseMPD, pickTracks, parseDuration, expandTemplate, parseRange};
+  globalThis.ShiliuDASH = {parseMPD, pickTracks, qualityOptions, parseDuration, expandTemplate, parseRange};
 })();

@@ -53,6 +53,10 @@
     ...(Array.isArray(entry?.backup_url) ? entry.backup_url : [])].filter(httpUrl).filter((url) => url !== biliUrl(entry)).slice(0, 3);
   const codecRank = (codecs) => (/^avc1/i.test(codecs || "") ? 0 : /^(hev1|hvc1)/i.test(codecs || "") ? 1 : 2);
 
+  // B站 quality ids (accept_quality); the label a viewer sees on the site.
+  const BILI_QUALITY = {127: "8K", 126: "杜比视界", 125: "HDR", 120: "4K", 116: "1080P 60帧", 112: "1080P 高码率",
+    80: "1080P", 74: "720P 60帧", 64: "720P", 32: "480P", 16: "360P", 6: "240P"};
+
   function bilibiliMedia(info, responseUrl) {
     const dash = info.dash;
     const duration = Number(dash?.duration) || Number(info.timelength) / 1000 || 0;
@@ -66,9 +70,21 @@
         .sort((a, b) => (Number(b.bandwidth) || 0) - (Number(a.bandwidth) || 0))[0];
       if (!video) return [];
       const height = Number(video.height) || 0;
+      // One entry per quality id: its best codec, in the same order as the choice above.
+      const variants = [];
+      for (const entry of dash.video.filter((e) => biliUrl(e)).sort((a, b) =>
+        ((Number(b.id) || 0) - (Number(a.id) || 0)) || (codecRank(a.codecs) - codecRank(b.codecs)) ||
+        ((Number(b.bandwidth) || 0) - (Number(a.bandwidth) || 0)))) {
+        const key = String(entry.id);
+        if (variants.some((v) => v.key === key)) continue;
+        const h = Number(entry.height) || 0;
+        variants.push({key, label: BILI_QUALITY[entry.id] || (h ? `${h}P` : key), height: h,
+          bitrate: Number(entry.bandwidth) || 0, url: biliUrl(entry), backupUrls: biliBackups(entry)});
+      }
       return [{url: biliUrl(video), audioUrl: audio ? biliUrl(audio) : null, kind: audio ? "split" : "file",
         backupUrls: biliBackups(video), audioBackupUrls: audio ? biliBackups(audio) : [],
-        source: "json", videoId, title: "", duration, manifest, quality: height ? `${height}p` : ""}];
+        source: "json", videoId, title: "", duration, manifest, quality: height ? `${height}p` : "",
+        variants, audioOnly: Boolean(audio)}];
     }
     // Older single-file delivery.
     if (Array.isArray(info.durl) && info.durl.length === 1 && httpUrl(info.durl[0]?.url)) {
@@ -133,6 +149,23 @@
     }
   }
 
+  function douyinVariants(video) {
+    const seen = new Map();
+    for (const rate of Array.isArray(video.bit_rate) ? video.bit_rate : []) {
+      const url = (rate?.play_addr?.url_list || []).find(httpUrl);
+      if (!url) continue;
+      const height = Number(rate.play_addr?.height) || 0;
+      const width = Number(rate.play_addr?.width) || 0;
+      const short = Math.min(width || height, height || width);
+      const label = short ? `${short}p` : (rate.gear_name || "默认");
+      const entry = {key: url, label, height: short, bitrate: Number(rate.bit_rate) || 0, url, h265: Boolean(rate.is_h265)};
+      const old = seen.get(label);
+      if (!old || (old.h265 && !entry.h265) || (old.h265 === entry.h265 && entry.bitrate > old.bitrate)) seen.set(label, entry);
+    }
+    return [...seen.values()].sort((a, b) => (b.height - a.height) || (b.bitrate - a.bitrate))
+      .map(({h265, ...rest}) => (h265 ? {...rest, label: rest.label + " H.265"} : rest));
+  }
+
   function bestDouyinUrl(video) {
     const options = [];
     for (const rate of Array.isArray(video.bit_rate) ? video.bit_rate : []) {
@@ -163,8 +196,10 @@
       if (typeof node.aweme_id === "string" && node.video && typeof node.video === "object") {
         const url = bestDouyinUrl(node.video);
         if (url) {
+          const variants = douyinVariants(node.video);
           found.push({url, kind: "file", source: "json", videoId: node.aweme_id,
-            title: typeof node.desc === "string" ? node.desc : "", duration: Number(node.video.duration) / 1000 || 0});
+            title: typeof node.desc === "string" ? node.desc : "", duration: Number(node.video.duration) / 1000 || 0,
+            variants: variants.length > 1 ? variants : []});
         }
       }
       // X GraphQL tweet results: {rest_id, legacy: {full_text, extended_entities: {media: [...]}}}
@@ -174,13 +209,20 @@
       // X media: {id_str, video_info: {duration_millis, variants: [{content_type, bitrate, url}]}}
       const variants = node.video_info?.variants;
       if (Array.isArray(variants)) {
-        const mp4 = variants
+        const mp4s = variants
           .filter((v) => v && v.content_type === "video/mp4" && httpUrl(v.url))
-          .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0))[0];
+          .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+        const mp4 = mp4s[0];
         if (mp4) {
+          const options = mp4s.map((v) => {
+            const size = String(v.url).match(/\/(\d{2,5})x(\d{2,5})\//);
+            const short = size ? Math.min(Number(size[1]), Number(size[2])) : 0;
+            return {key: v.url, label: short ? `${short}p` : `${Math.round((Number(v.bitrate) || 0) / 1000)} kbps`,
+              height: short, bitrate: Number(v.bitrate) || 0, url: v.url};
+          });
           found.push({url: mp4.url, kind: "file", source: "json", videoId: context.tweetId || null,
             mediaId: node.id_str || null, title: context.title || "", bitrate: Number(mp4.bitrate) || 0,
-            duration: Number(node.video_info.duration_millis) / 1000 || 0});
+            duration: Number(node.video_info.duration_millis) / 1000 || 0, variants: options.length > 1 ? options : []});
         }
       }
       return null;

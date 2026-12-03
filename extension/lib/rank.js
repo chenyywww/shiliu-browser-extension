@@ -67,7 +67,8 @@
 
     const groups = new Map();
     for (const original of candidates) {
-      if (childUrls.has(original.url)) continue;
+      // Variant playlists are reached through their master; separate audio/subtitle tracks are no video.
+      if (childUrls.has(original.url) || original.trackOnly) continue;
       const item = {...original, why: []};
       let parsed;
       try { parsed = new URL(item.url); } catch { continue; }

@@ -1,6 +1,6 @@
 {
   "name": "shiliu-browser-extension",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
   "description": "Download the video you are watching, entirely in the browser. Companion to shiliu-downloader.",
   "license": "MIT",

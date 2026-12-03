@@ -43,11 +43,26 @@
       const manifest = HLS.hlsMetadata(data.text, data.url);
       if (manifest.valid) queue({url: data.url, kind: "hls", source: "network", manifest});
     } else if (data.kind === "dash") {
-      queue({url: data.url, kind: "dash", source: "network"});
+      queue({url: data.url, kind: "dash", source: "network", ...mpdSummary(data.text, data.url)});
     } else if (data.kind === "json" && typeof data.text === "string") {
       for (const item of Extract.mediaFromJson(data.text, data.url)) queue(item);
     }
   });
+
+  // Versions of an MPD for the quality menu; any parse problem just means no menu.
+  function mpdSummary(text, url) {
+    if (typeof text !== "string" || !text || !globalThis.ShiliuDASH) return {};
+    try {
+      const mpd = globalThis.ShiliuDASH.parseMPD(text, url);
+      const options = globalThis.ShiliuDASH.qualityOptions(mpd);
+      return {
+        manifest: {valid: true, vod: !mpd.live, master: false, duration: mpd.duration || 0, children: []},
+        variants: options.variants, audioOnly: options.audio,
+      };
+    } catch {
+      return {};
+    }
+  }
 
   // browser.py collected the same fields through Playwright.
   function scanVideos() {

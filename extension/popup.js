@@ -57,19 +57,24 @@ function render(data, tabId) {
     const meta = [kindLabel[item.kind] || item.kind, item.quality,
       clock(item.manifest?.duration || item.duration), bytes(item.size)].filter(Boolean).join(" · ");
     const canSave = ["hls", "file", "split", "dash"].includes(item.kind);
+    const options = item.options || [];
+    const choose = canSave && !queued.has(item.url) && (options.length > 1)
+      ? `<select data-choice-for="${escapeHTML(item.url)}" title="选择画质或只下载音频">${options.map((o) =>
+        `<option value="${escapeHTML(o.key)}">${escapeHTML(o.label)}</option>`).join("")}</select>` : "";
     return `<li class="candidate ${index === 0 ? "best" : ""}" data-kind="${item.kind}">
       <div class="candidate-main">
         <div class="candidate-title">${index === 0 ? '<span class="tag good">推荐</span>' : ""}${escapeHTML(item.title ? item.title.slice(0, 60) : shortUrl(item.url))}</div>
         <div class="muted small">${escapeHTML(meta)}${item.why?.length ? " · " + escapeHTML(item.why.join("，")) : ""}</div>
         <div class="muted small url" title="${escapeHTML(item.url)}">${escapeHTML(shortUrl(item.url))}</div>
       </div>
-      ${canSave ? (queued.has(item.url) ? `<button class="primary" disabled>已加入</button>` : `<button class="primary" data-save="${escapeHTML(item.url)}">下载</button>`) : `<span class="muted small">暂不支持</span>`}
+      ${choose}${canSave ? (queued.has(item.url) ? `<button class="primary" disabled>已加入</button>` : `<button class="primary" data-save="${escapeHTML(item.url)}">下载</button>`) : `<span class="muted small">暂不支持</span>`}
     </li>`;
   }).join("");
   for (const button of document.querySelectorAll("[data-save]")) {
     button.addEventListener("click", async () => {
       button.disabled = true;
-      const result = await chrome.runtime.sendMessage({type: "download", tabId, url: button.dataset.save});
+      const select = [...document.querySelectorAll("select[data-choice-for]")].find((s) => s.dataset.choiceFor === button.dataset.save);
+      const result = await chrome.runtime.sendMessage({type: "download", tabId, url: button.dataset.save, choice: select ? select.value : ""});
       if (!result?.ok) {
         button.disabled = false;
         $("#notes").insertAdjacentHTML("afterbegin", `<div class="note error">${escapeHTML(result?.error || "未能加入下载队列。")}</div>`);

@@ -97,6 +97,12 @@
     return level;
   }
 
+  // Handler type of each track in an init segment: "vide", "soun", ...
+  function trackKinds(init) {
+    return find(init, ["moov", "trak", "mdia", "hdlr"])
+      .map((box) => String.fromCharCode(...init.subarray(box.body + 8, box.body + 12)));
+  }
+
   function trackIdOffset(view, tkhd) {
     return tkhd.body + 4 + (view.getUint8(tkhd.body) === 1 ? 16 : 8);
   }
@@ -355,5 +361,5 @@
     return out;
   }
 
-  globalThis.ShiliuMP4 = {setDuration, boxes, mergeInit, rewriteFragment, parseInit, FragmentReader, trackTimescales};
+  globalThis.ShiliuMP4 = {setDuration, boxes, mergeInit, rewriteFragment, parseInit, FragmentReader, trackTimescales, trackKinds};
 })();

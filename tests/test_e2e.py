@@ -15,6 +15,7 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 
@@ -155,6 +156,19 @@ MPD_PARSER_CHECKS = r"""() => {
   check("multi-Period refused", () => throws(() => D.pickTracks(D.parseMPD(mpd(
     `<Period duration="PT4S"><AdaptationSet contentType="video" mimeType="video/mp4"><Representation id="v" bandwidth="1"><BaseURL>v.mp4</BaseURL></Representation></AdaptationSet></Period>
      <Period duration="PT4S"><AdaptationSet contentType="video" mimeType="video/mp4"><Representation id="v" bandwidth="1"><BaseURL>v.mp4</BaseURL></Representation></AdaptationSet></Period>`), url)), /Period/));
+  check("quality options and choices", () => {
+    const m = D.parseMPD(two(`
+      <Representation id="a1080" mimeType="video/mp4" codecs="avc1" height="1080" bandwidth="4"><BaseURL>a.mp4</BaseURL></Representation>
+      <Representation id="h1080" mimeType="video/mp4" codecs="hvc1" height="1080" bandwidth="5"><BaseURL>h.mp4</BaseURL></Representation>
+      <Representation id="a720" mimeType="video/mp4" codecs="avc1" height="720" bandwidth="2"><BaseURL>b.mp4</BaseURL></Representation>`), url);
+    const options = D.qualityOptions(m);
+    eq(options.variants.map((v) => v.label), ["1080p", "720p"]);
+    eq(options.audio, true);
+    eq(D.pickTracks(m, {height: 720}).video.id, "a720");
+    eq(D.pickTracks(m, {height: 480}).video.id, "a1080");
+    const only = D.pickTracks(m, {audioOnly: true});
+    eq([only.video, only.audio.id], [null, "hi"]);
+  });
   check("durations", () => { eq(D.parseDuration("PT1H2M3.5S"), 3723.5); eq(D.parseDuration("P1DT1S"), 86401); eq(D.parseDuration("bad"), null); });
   return failures.length ? failures.join("\n") : "ok";
 }"""
@@ -197,6 +211,8 @@ DASH_PAGE = """<!doctype html><meta charset="utf-8"><title>DASH 测试</title>
 <script>
   for (const name of ['dash_tl', 'dash_num', 'dash_list', 'dash_base', 'dash_vonly'])
     fetch('/media/' + name + '/manifest.mpd').then((r) => r.text());
+  // A player reading one track by byte range: not a whole video, must not be listed.
+  fetch('/media/dash_list/manifest-stream0.mp4', {headers: {Range: 'bytes=0-999'}}).then((r) => r.arrayBuffer());
 </script>"""
 
 # On-demand profile: one fragmented MP4 per track, described by SegmentBase.
@@ -213,6 +229,37 @@ SEGMENT_BASE_MPD = """<?xml version="1.0"?>
   </AdaptationSet>
  </Period>
 </MPD>"""
+
+
+# A segmented player whose master playlist offers two versions.
+QUALITY_PAGE = """<!doctype html><meta charset="utf-8"><title>画质选择测试</title>
+<video id="player" width="480" height="270" style="background:#222"></video>
+<script>
+  document.querySelector('#player').src = URL.createObjectURL(new MediaSource());
+  fetch('/media/multi/master.m3u8').then((r) => r.text());
+</script>"""
+
+
+# Like a real embedded player (playerrecord-style): an MSE <video> whose stream has a separate audio
+# playlist, loaded before the video one; ad streams in the page then keep
+# adding new segment files until the capture list overflows. Also an H.265
+# stream (mux.js can only read its audio) and an audio playlist on its own.
+SILENT_PAGE = """<!doctype html><meta charset="utf-8"><title>只有声音测试</title>
+<video id="player" width="480" height="270" style="background:#222"></video>
+<script>
+  const source = new MediaSource();
+  document.querySelector('#player').src = URL.createObjectURL(source);
+  source.addEventListener('sourceopen', () => { source.duration = 6; });
+  const get = (url) => fetch(url).then((r) => r.text());
+  get('/media/sep_ts/master.m3u8')
+    .then(() => get('/media/sep_ts/stream_1.m3u8'))
+    .then(() => get('/media/sep_ts/stream_0.m3u8'))
+    .then(() => Promise.all([get('/media/hevc/media.m3u8'), get('/media/sep_cmaf/stream_1.m3u8')]))
+    .then(async () => {
+      for (let i = 0; i < 170; i++) await fetch('/media/ads/ad.mp4?n=' + i);
+      document.body.dataset.flooded = '1';
+    });
+</script>"""
 
 
 def timeline_json(origin):
@@ -235,7 +282,7 @@ class FixtureHandler(http.server.SimpleHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        pages = {"/page.html": PAGE, "/x.html": X_PAGE, "/mse.html": MSE_PAGE, "/dash.html": DASH_PAGE,
+        pages = {"/page.html": PAGE, "/x.html": X_PAGE, "/mse.html": MSE_PAGE, "/dash.html": DASH_PAGE, "/quality.html": QUALITY_PAGE, "/silent.html": SILENT_PAGE,
                  "/bili_inline.html": bilibili_page(self.page_origin, "页面内数据", True),
                  "/bili_api.html": bilibili_page(self.page_origin, "接口数据", False)}
         apis = {"/i/api/graphql/": timeline_json, "/x/player/wbi/playurl": bilibili_playinfo}
@@ -301,6 +348,12 @@ def source_args(seconds):
             "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "25", "-sc_threshold", "0",
             "-c:a", "aac", "-b:a", "64k", "-shortest"]
+
+
+def video_width(path):
+    info = json.loads(subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width", "-of", "json", str(path)], timeout=30))
+    return info["streams"][0]["width"]
 
 
 def probe(path):
@@ -387,12 +440,34 @@ class ExtensionTests(unittest.TestCase):
         (media / "dash_vonly").mkdir()
         ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=6", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "25",
                "-f", "dash", "-seg_duration", "2", "manifest.mpd", cwd=media / "dash_vonly")
+        # Two versions of one stream for the quality menu: 320x180 and 160x90.
+        (media / "multi").mkdir()
+        for name, size in (("hi", "320x180"), ("lo", "160x90")):
+            ffmpeg("-f", "lavfi", "-i", f"testsrc2=s={size}:r=25:d=6", "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
+                   "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "25", "-c:a", "aac", "-shortest",
+                   "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
+                   "-hls_segment_filename", f"{name}_%03d.ts", f"{name}.m3u8", cwd=media / "multi")
+        (media / "multi" / "master.m3u8").write_text(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=320x180\nhi.m3u8\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=120000,RESOLUTION=160x90\nlo.m3u8\n", encoding="utf-8")
         (media / "dash_base").mkdir()
         shutil.copyfile(media / "dash_list" / "manifest-stream0.mp4", media / "dash_base" / "video.mp4")
         shutil.copyfile(media / "dash_list" / "manifest-stream1.mp4", media / "dash_base" / "audio.mp4")
         (media / "dash_base" / "manifest.mpd").write_text(SEGMENT_BASE_MPD, encoding="utf-8")
         ffmpeg(*source_args(5), "-movflags", "+faststart", str(media / "x111.mp4"))
         ffmpeg(*source_args(8), "-movflags", "+faststart", str(media / "x222.mp4"))
+        # Small ad clips, and an H.265 + AAC stream in TS segments.
+        (media / "ads").mkdir()
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=64x36:r=10:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(media / "ads" / "ad.mp4"))
+        (media / "hevc").mkdir()
+        try:
+            ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=6", "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
+                   "-c:v", "libx265", "-x265-params", "log-level=error", "-c:a", "aac", "-shortest",
+                   "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
+                   "-hls_segment_filename", "h_%03d.ts", "media.m3u8", cwd=media / "hevc")
+            cls.hevc = True
+        except subprocess.CalledProcessError:
+            cls.hevc = False  # this FFmpeg has no H.265 encoder
 
         handler = functools.partial(FixtureHandler, directory=str(cls.work / "site"))
         cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -575,6 +650,140 @@ class ExtensionTests(unittest.TestCase):
                     self.assertEqual(decoded.returncode, 0, decoded.stderr.decode("utf-8", "replace"))
                 # Four layouts merged with their audio; the video-only MPD stays video-only.
                 self.assertEqual(sorted(kinds), ["audio+video"] * 4 + ["video"])
+            finally:
+                context.close()
+
+    def wait_jobs(self, worker, count, timeout=90):
+        """All jobs from storage once `count` exist and none is still pending."""
+        jobs = []
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            jobs = worker.evaluate("""async () => Object.entries(await chrome.storage.session.get(null))
+                .filter(([k]) => k.startsWith('job:')).map(([, j]) => j).sort((a, b) => a.created - b.created)""")
+            if len(jobs) >= count and all(j["status"] not in ("queued", "running") for j in jobs):
+                return jobs
+            time.sleep(1)
+        self.fail(f"jobs did not finish: {jobs}")
+
+    def open_menu(self, page, video):
+        box = video.bounding_box()
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        more = page.locator("shiliu-overlay").locator(".more")
+        expect(more).to_be_visible()
+        more.click()
+        menu = page.locator("shiliu-overlay").locator(".menu button")
+        expect(menu.first).to_be_visible()
+        return menu
+
+    def test_quality_menu_audio_only_badge_and_notification(self):
+        origin = FixtureHandler.page_origin
+        with sync_playwright() as playwright:
+            context, worker, extension_id = open_with_extension(playwright, self.work / "profile_q", self.work / "downloads_q")
+            try:
+                worker.evaluate("() => chrome.storage.local.set({rangeChunk: 65536})")
+                page = context.new_page()
+                # HLS with two versions: the menu lists both; the lower one is downloaded.
+                page.goto(origin + "quality.html", wait_until="networkidle")
+                self.wait_for_capture(worker, origin + "quality.html", "multi/master.m3u8")
+                menu = self.open_menu(page, page.locator("#player"))
+                self.assertEqual(menu.all_inner_texts(), ["180p（最高）", "90p"])
+                with context.expect_page() as opened:
+                    menu.filter(has_text="90p").click()
+                downloader = opened.value
+                jobs = self.wait_jobs(worker, 1)
+                self.assertEqual(jobs[0]["status"], "done", jobs[0])
+                self.assertEqual(video_width(jobs[0]["output"]), 160)
+                # Finished: ✓ on that tab's icon, and a notification.
+                tab_id = worker.evaluate("async (url) => (await chrome.tabs.query({url}))[0].id", origin + "quality.html")
+                self.assertEqual(worker.evaluate("(tabId) => chrome.action.getBadgeText({tabId})", tab_id), "✓")
+                notes = worker.evaluate("() => chrome.notifications.getAll()")
+                self.assertIn("shiliu:" + jobs[0]["id"], notes)
+
+                # B站: audio only, and a lower quality by its site label.
+                page.goto(origin + "bili_inline.html", wait_until="networkidle")
+                self.wait_for_capture(worker, origin + "bili_inline.html", "v80.m4s")
+                menu = self.open_menu(page, page.locator("#player"))
+                self.assertEqual(menu.all_inner_texts(), ["1080P（最高）", "480P", "仅音频（m4a）"])
+                menu.filter(has_text="仅音频").click()
+                jobs = self.wait_jobs(worker, 2)
+                menu = self.open_menu(page, page.locator("#player"))
+                menu.filter(has_text="480P").click()
+                jobs = self.wait_jobs(worker, 3)
+                audio_job, low_job = jobs[1], jobs[2]
+                self.assertEqual((audio_job["status"], low_job["status"]), ("done", "done"), jobs)
+                self.assertEqual(probe(audio_job["output"])[1], {"audio"})
+                self.assertEqual(video_width(low_job["output"]), 160)
+
+                # Popup: MPD audio only through the selector; range-read track not listed.
+                page.goto(origin + "dash.html", wait_until="networkidle")
+                self.wait_for_capture(worker, origin + "dash.html", "media/dash_tl/manifest.mpd")
+                tab_id = worker.evaluate("async (url) => (await chrome.tabs.query({url}))[0].id", origin + "dash.html")
+                popup = context.new_page()
+                popup.goto(f"chrome-extension://{extension_id}/popup.html?tabId={tab_id}")
+                mpd = origin + "media/dash_tl/manifest.mpd"
+                select = popup.locator(f'select[data-choice-for="{mpd}"]')
+                expect(select).to_be_visible()
+                select.select_option("audio")
+                popup.locator(f'[data-save="{mpd}"]').click()
+                jobs = self.wait_jobs(worker, 4)
+                self.assertEqual(jobs[3]["status"], "done", jobs[3])
+                self.assertEqual(probe(jobs[3]["output"])[1], {"audio"})
+                self.assertAlmostEqual(probe(jobs[3]["output"])[0], 6, delta=0.3)
+                expect(popup.locator(f'[data-save="{origin}media/dash_list/manifest-stream0.mp4"]')).to_have_count(0)
+            finally:
+                context.close()
+
+    def test_no_picture_less_mp4_from_audio_tracks_or_h265(self):
+        origin = FixtureHandler.page_origin
+        page_url = origin + "silent.html"
+        with sync_playwright() as playwright:
+            context, worker, extension_id = open_with_extension(playwright, self.work / "profile_s", self.work / "downloads_s")
+            try:
+                page = context.new_page()
+                page.goto(page_url)
+                page.wait_for_function("document.body.dataset.flooded === '1' && document.querySelector('#player').duration === 6",
+                                       timeout=60000)
+                self.wait_for_capture(worker, page_url, "ad.mp4?n=169")
+                state = worker.evaluate("""async (url) => { const [tab] = await chrome.tabs.query({url});
+                    return (await chrome.storage.session.get(`tab:${tab.id}`))[`tab:${tab.id}`]; }""", page_url)
+                urls = set(state["candidates"])
+                # Over the limit, the ad files went first; the stream and its playlists stayed.
+                self.assertEqual(len(urls), 150)
+                for part in ("master.m3u8", "stream_0.m3u8", "stream_1.m3u8"):
+                    self.assertIn(origin + "media/sep_ts/" + part, urls)
+                self.assertEqual(state["candidates"][origin + "media/sep_ts/stream_1.m3u8"].get("trackOnly"), "audio")
+
+                # The separate audio playlist is not offered as a video of its own.
+                tab_id = worker.evaluate("async (url) => (await chrome.tabs.query({url}))[0].id", page_url)
+                popup = context.new_page()
+                popup.goto(f"chrome-extension://{extension_id}/popup.html?tabId={tab_id}")
+                expect(popup.locator(f'[data-save="{origin}media/sep_ts/master.m3u8"]')).to_have_count(1)
+                expect(popup.locator(f'[data-save="{origin}media/sep_ts/stream_1.m3u8"]')).to_have_count(0)
+
+                # The button on the video downloads the master: picture and sound.
+                with context.expect_page():
+                    self.hover_and_click(page, page.locator("#player"))
+                # Playwright saves downloads under random names: check the type Chrome recorded.
+                saved_type = lambda job: worker.evaluate("async (id) => (await chrome.downloads.search({id}))[0].mime", job["downloadId"])
+                jobs = self.wait_jobs(worker, 1)
+                self.assertEqual(jobs[0]["url"], origin + "media/sep_ts/master.m3u8")
+                self.assertEqual((jobs[0]["status"], saved_type(jobs[0])), ("done", "video/mp4"), jobs[0])
+                self.assertEqual(probe(jobs[0]["output"])[1], {"video", "audio"})
+
+                # An audio playlist seen without its master is saved as .m4a, with a note.
+                lone = origin + "media/sep_cmaf/stream_1.m3u8"
+                popup.locator(f'[data-save="{lone}"]').click()
+                jobs = self.wait_jobs(worker, 2)
+                self.assertEqual((jobs[1]["status"], saved_type(jobs[1])), ("done", "audio/mp4"), jobs[1])
+                self.assertEqual(probe(jobs[1]["output"])[1], {"audio"})
+                self.assertIn("只有声音", jobs[1]["message"])
+
+                # H.265 in TS: mux.js would keep only the audio; the original TS is saved instead.
+                if self.hevc:
+                    popup.locator(f'[data-save="{origin}media/hevc/media.m3u8"]').click()
+                    jobs = self.wait_jobs(worker, 3)
+                    self.assertEqual((jobs[2]["status"], saved_type(jobs[2])), ("done", "video/mp2t"), jobs[2])
+                    self.assertEqual(probe(jobs[2]["output"])[1], {"video", "audio"})
             finally:
                 context.close()
 

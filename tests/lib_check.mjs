@@ -187,6 +187,51 @@ check("ranking folds captured variants into their master and flags live playlist
   assert.ok(items[0].why.includes("时长与播放器一致"));
 });
 
+check("separate audio and subtitle playlists are parts of their master, never videos", () => {
+  const master = ["#EXTM3U",
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Default",DEFAULT=YES,URI="audio/track-1/audio.m3u8"',
+    '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="en",URI="subs/en.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=8340249,AUDIO="audio"', "video/video.m3u8"].join("\n");
+  const meta = HLS.hlsMetadata(master, "https://cdn.test/f/master.m3u8");
+  assert.deepEqual(Array.from(meta.children), ["https://cdn.test/f/video/video.m3u8"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(meta.tracks)), [{url: "https://cdn.test/f/audio/track-1/audio.m3u8", type: "AUDIO"},
+    {url: "https://cdn.test/f/subs/en.m3u8", type: "SUBTITLES"}]);
+  // Embedded player with a separate audio track: the audio playlist loads first and is as long as the video. Even
+  // with the master gone from the list, the audio track is never chosen.
+  const frame = "https://player.test/e/1";
+  const playlist = (url, order, extra = {}) => ({url, kind: "hls", source: "network", frame, order,
+    manifest: {valid: true, vod: true, duration: 2277, children: []}, ...extra});
+  const {items} = Rank.rankCandidates([
+    playlist("https://cdn.test/f/audio/track-1/audio.m3u8", 1, {trackOnly: "audio"}),
+    playlist("https://cdn.test/f/video/video.m3u8", 2),
+  ], {[frame]: [{tag: "video", area: 1000, src: "blob:x", duration: 2277}]}, frame);
+  assert.deepEqual(Array.from(items, (i) => i.url), ["https://cdn.test/f/video/video.m3u8"]);
+});
+
+check("TS video detection and init track kinds (no picture-less .mp4)", () => {
+  const packet = (pid, streamId) => {
+    const p = new Uint8Array(188).fill(0xff);
+    p.set([0x47, 0x40 | (pid >> 8), pid & 0xff, 0x10, 0, 0, 1, streamId]);
+    return p;
+  };
+  const ts = (...packets) => { const out = new Uint8Array(packets.length * 188); packets.forEach((p, i) => out.set(p, i * 188)); return out; };
+  assert.equal(HLS.tsHasVideo(ts(packet(0x101, 0xc0), packet(0x100, 0xe0))), true);
+  assert.equal(HLS.tsHasVideo(ts(packet(0x101, 0xc0), packet(0x101, 0xc0))), false);
+  const box = (type, ...parts) => {
+    const size = 8 + parts.reduce((n, p) => n + p.length, 0);
+    const out = new Uint8Array(size);
+    new DataView(out.buffer).setUint32(0, size);
+    out.set([...type].map((c) => c.charCodeAt(0)), 4);
+    let o = 8;
+    for (const p of parts) { out.set(p, o); o += p.length; }
+    return out;
+  };
+  const hdlr = (kind) => box("hdlr", new Uint8Array(8), Uint8Array.from(kind, (c) => c.charCodeAt(0)), new Uint8Array(13));
+  const init = box("moov", box("trak", box("mdia", hdlr("vide"))), box("trak", box("mdia", hdlr("soun"))));
+  assert.deepEqual(Array.from(MP4.trackKinds(init)), ["vide", "soun"]);
+  assert.deepEqual(Array.from(MP4.trackKinds(box("moov", box("trak", box("mdia", hdlr("soun")))))), ["soun"]);
+});
+
 check("setDuration fills unknown mvhd/tkhd/mdhd durations", () => {
   const box = (type, payload) => {
     const out = new Uint8Array(8 + payload.length);
@@ -253,6 +298,57 @@ check("mergeInit handles version-1 (64-bit) mvhd/tkhd/mdhd headers", () => {
   assert.equal(parsed.mvhd.length, 120);
   assert.equal(view.getUint32(116), 259);
   assert.deepEqual([...MP4.trackTimescales(merged).entries()], [[257, 90000], [258, 48000]]);
+});
+
+check("HLS versions are listed and a chosen one is honoured", () => {
+  const text = ["#EXTM3U", '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",DEFAULT=YES,URI="audio.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=1280x720,AUDIO="a"', "720.m3u8",
+    '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,AUDIO="a"', "1080.m3u8",
+    '#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,AUDIO="a"', "720hi.m3u8"].join("\n");
+  const meta = HLS.hlsMetadata(text, "https://cdn.test/m/master.m3u8");
+  assert.deepEqual(Array.from(meta.variants, (v) => `${v.height}/${v.bandwidth}/${v.audio}`), ["1080/4000000/true", "720/2000000/true", "720/900000/true"]);
+  const rows = HLS.lines(text);
+  assert.equal(HLS.selectVariant("https://cdn.test/m/master.m3u8", rows).url, "https://cdn.test/m/1080.m3u8");
+  assert.equal(HLS.selectVariant("https://cdn.test/m/master.m3u8", rows, {height: 720, bandwidth: 900000}).url, "https://cdn.test/m/720.m3u8");
+  // A height that no longer exists falls back to the best one below it.
+  assert.equal(HLS.selectVariant("https://cdn.test/m/master.m3u8", rows, {height: 900, bandwidth: 0}).url, "https://cdn.test/m/720hi.m3u8");
+  // A version without RESOLUTION (an audio-only stream) is chosen by bitrate, not mistaken for "no choice".
+  const withAudio = HLS.lines(text + '\n#EXT-X-STREAM-INF:BANDWIDTH=96000,CODECS="mp4a.40.2"\naudio_only.m3u8');
+  assert.equal(HLS.selectVariant("https://cdn.test/m/master.m3u8", withAudio, {height: 0, bandwidth: 96000}).url, "https://cdn.test/m/audio_only.m3u8");
+  assert.equal(HLS.hlsMetadata(withAudio.join("\n"), "https://cdn.test/m/master.m3u8").variants.at(-1).codecs, "mp4a.40.2");
+});
+
+check("B站, X and 抖音 data give one menu entry per version", () => {
+  const cdn = "https://cdn.test/";
+  const [bili] = Extract.mediaFromJson(JSON.stringify({data: {dash: {duration: 5, video: [
+    {id: 80, codecs: "hev1", height: 1080, baseUrl: cdn + "80h.m4s"}, {id: 80, codecs: "avc1", height: 1080, baseUrl: cdn + "80a.m4s"},
+    {id: 64, codecs: "avc1", height: 720, baseUrl: cdn + "64.m4s"}, {id: 116, codecs: "avc1", height: 1080, baseUrl: cdn + "116.m4s"}],
+    audio: [{id: 30280, bandwidth: 2, baseUrl: cdn + "a.m4s"}]}}}), "https://www.bilibili.com/video/BV1xx411c7mD/");
+  assert.deepEqual(Array.from(bili.variants, (v) => `${v.key}|${v.label}|${v.url.split("/").pop()}`),
+    ["116|1080P 60帧|116.m4s", "80|1080P|80a.m4s", "64|720P|64.m4s"]);
+  assert.equal(bili.audioOnly, true);
+
+  const [x] = Extract.mediaFromJson(JSON.stringify({rest_id: "1", legacy: {full_text: "t", extended_entities: {media: [{id_str: "9",
+    video_info: {variants: [{content_type: "video/mp4", bitrate: 832000, url: cdn + "vid/640x360/a.mp4"},
+      {content_type: "video/mp4", bitrate: 2176000, url: cdn + "vid/1280x720/b.mp4"}]}}]}}}), "https://x.com/i/api/graphql/x");
+  assert.deepEqual(Array.from(x.variants, (v) => v.label), ["720p", "360p"]);
+
+  const [douyin] = Extract.mediaFromJson(JSON.stringify({aweme_id: "7", desc: "d", video: {duration: 5000, bit_rate: [
+    {bit_rate: 3000000, is_h265: 1, play_addr: {width: 1080, height: 1920, url_list: [cdn + "1080h265.mp4"]}},
+    {bit_rate: 2000000, is_h265: 0, play_addr: {width: 1080, height: 1920, url_list: [cdn + "1080.mp4"]}},
+    {bit_rate: 900000, is_h265: 0, play_addr: {width: 720, height: 1280, url_list: [cdn + "720.mp4"]}}]}}), "https://www.douyin.com/aweme/v1/web/aweme/detail/");
+  assert.deepEqual(Array.from(douyin.variants, (v) => `${v.label}|${v.url.split("/").pop()}`), ["1080p|1080.mp4", "720p|720.mp4"]);
+});
+
+check("icons are valid PNGs of the declared sizes", () => {
+  const manifest = JSON.parse(readFileSync(fileURLToPath(new URL("../extension/manifest.json", import.meta.url)), "utf8"));
+  for (const [size, path] of Object.entries(manifest.icons)) {
+    const png = readFileSync(fileURLToPath(new URL("../extension/" + path, import.meta.url)));
+    assert.equal(png.subarray(1, 4).toString("latin1"), "PNG", path);
+    assert.equal(png.readUInt32BE(16), Number(size), path);
+    assert.equal(png.readUInt32BE(20), Number(size), path);
+  }
+  assert.deepEqual(manifest.action.default_icon, manifest.icons);
 });
 
 let failed = 0;

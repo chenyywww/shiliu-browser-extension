@@ -27,7 +27,9 @@
         }
       }, () => {});
     } else if (isDashUrl(url) || type.includes("dash+xml")) {
-      post({kind: "dash", url});
+      readText().then((text) => {
+        post({kind: "dash", url, text: typeof text === "string" && text.length <= MAX_TEXT ? text : ""});
+      }, () => post({kind: "dash", url, text: ""}));
     } else if (type.includes("json") || type.startsWith("text/plain")) {
       readText().then((text) => {
         if (typeof text !== "string" || text.length > MAX_TEXT) return;

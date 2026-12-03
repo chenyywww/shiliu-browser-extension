@@ -21,6 +21,9 @@
   let hideTimer = 0;
   let busy = false;
   let panelOpen = false;
+  let menuOpen = false;
+  let more = null;
+  let menu = null;
 
   function build() {
     host = document.createElement("shiliu-overlay");
@@ -32,10 +35,20 @@
         pointer-events: auto; font: 13px/1.4 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
       .wrap[hidden] { display: none; }
       button { font: inherit; cursor: pointer; border: 0; }
-      .dl { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px 6px 9px; border-radius: 999px;
-        background: rgba(20, 24, 33, .82); color: #fff; box-shadow: 0 2px 10px rgba(0,0,0,.35);
+      .group { display: inline-flex; border-radius: 999px; box-shadow: 0 2px 10px rgba(0,0,0,.35); }
+      .dl, .more { display: inline-flex; align-items: center; gap: 6px; background: rgba(20, 24, 33, .82); color: #fff;
         backdrop-filter: blur(6px); transition: background .15s; }
-      .dl:hover { background: #2f5bd3; }
+      .dl { padding: 6px 10px 6px 9px; border-radius: 999px 0 0 999px; }
+      .more { padding: 6px 9px 6px 7px; border-radius: 0 999px 999px 0; border-left: 1px solid rgba(255,255,255,.22); }
+      .more[hidden] { display: none; }
+      .group:has(.more[hidden]) .dl { border-radius: 999px; }
+      .dl:hover, .more:hover, .more[aria-expanded="true"] { background: #2f5bd3; }
+      .menu { min-width: 170px; padding: 4px; border-radius: 10px; background: #fff; color: #172033;
+        box-shadow: 0 6px 24px rgba(0,0,0,.3); display: grid; }
+      .menu[hidden] { display: none; }
+      .menu button { text-align: left; padding: 7px 10px; border-radius: 6px; background: none; color: inherit; white-space: nowrap; }
+      .menu button:hover { background: #eef1f7; }
+      .menu .note { padding: 7px 10px; color: #687389; }
       .dl[data-state="busy"] { opacity: .8; cursor: progress; }
       .dl[data-state="done"] { background: #1f7a5c; }
       .dl svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2.2;
@@ -49,7 +62,8 @@
       .row .pc { background: #2f5bd3; color: #fff; }
     </style>
     <div class="wrap" hidden>
-      <button class="dl" type="button" data-state="idle">${ICON}<span>下载</span></button>
+      <div class="group"><button class="dl" type="button" data-state="idle">${ICON}<span>下载</span></button><button class="more" type="button" title="选择画质或只下载音频" aria-haspopup="menu" aria-expanded="false">▾</button></div>
+      <div class="menu" role="menu" hidden></div>
       <div class="panel" role="alert" hidden><p></p><div class="row">
         <button class="pc" type="button">交给电脑上的拾流</button><button class="close" type="button">关闭</button></div></div>
     </div>`;
@@ -57,6 +71,13 @@
     button = root.querySelector(".dl");
     label = button.querySelector("span");
     panel = root.querySelector(".panel");
+    more = root.querySelector(".more");
+    menu = root.querySelector(".menu");
+    more.addEventListener("click", toggleMenu);
+    menu.addEventListener("click", (event) => {
+      const item = event.target.closest("button[data-key]");
+      if (item) download(event, item.dataset.key);
+    });
     // Keep the page's own click/drag handlers (e.g. "open post") from reacting.
     for (const type of ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick"]) {
       wrap.addEventListener(type, (event) => event.stopPropagation());
@@ -83,7 +104,58 @@
   function setState(state, text) {
     button.dataset.state = state;
     label.textContent = text;
-    button.title = youtube() ? "YouTube 由电脑上的拾流下载：打开工作台并填好这个视频的地址" : "用拾流下载这个视频";
+    button.title = youtube() ? "YouTube 由电脑上的拾流下载：打开工作台并填好这个视频的地址" : "用拾流下载这个视频（最高画质）";
+    more.hidden = youtube();
+  }
+
+  function closeMenu() {
+    if (!menuOpen) return;
+    menu.hidden = true;
+    menu.textContent = "";
+    more.setAttribute("aria-expanded", "false");
+    menuOpen = false;
+    schedule();
+  }
+
+  // Versions of the media this button would download, asked for on demand.
+  async function toggleMenu(event) {
+    event.preventDefault();
+    if (!event.isTrusted || busy || !current) return;
+    if (menuOpen) { closeMenu(); return; }
+    if (panelOpen) closePanel();
+    menuOpen = true;
+    more.setAttribute("aria-expanded", "true");
+    menu.innerHTML = '<div class="note">正在读取可选画质…</div>';
+    menu.hidden = false;
+    schedule();
+    let result;
+    try {
+      result = await chrome.runtime.sendMessage({type: "videoOptions", frame: location.href, video: globalThis.ShiliuVideo.describeVideo(current)});
+    } catch {
+      result = {ok: false, error: "扩展刚刚更新过，请刷新这个网页后再试。"};
+    }
+    if (!menuOpen) return;
+    if (!result?.ok) {
+      closeMenu();
+      showPanel(result?.error || "没有找到这个视频的下载地址。");
+      return;
+    }
+    menu.textContent = "";
+    for (const option of result.options) {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.setAttribute("role", "menuitem");
+      item.dataset.key = option.key;
+      item.textContent = option.label;
+      menu.append(item);
+    }
+    if (result.options.length === 1 && !result.options[0].key) {
+      const note = document.createElement("div");
+      note.className = "note";
+      note.textContent = "这个视频只有一种画质";
+      menu.append(note);
+    }
+    schedule();
   }
 
   function showPanel(message, offerPc = true) {
@@ -132,7 +204,7 @@
   function update() {
     scheduled = 0;
     const found = videoAt(pointer.x, pointer.y);
-    const stay = () => busy || panelOpen || overButton(pointer.x, pointer.y);
+    const stay = () => busy || panelOpen || menuOpen || overButton(pointer.x, pointer.y);
     if (found) {
       clearTimeout(hideTimer);
       hideTimer = 0;
@@ -140,6 +212,7 @@
         current = found;
         if (host) setState("idle", idleText());
         if (panelOpen) closePanel();
+        if (menuOpen) closeMenu();
       }
     } else if (current && !stay() && !hideTimer) {
       // Short grace period so the pointer can travel onto the button.
@@ -161,17 +234,19 @@
     wrap.style.top = `${top + 10}px`;
   }
 
-  async function download(event) {
+  async function download(event, choice = "") {
     event.preventDefault();
     // Only a real user click may start a download; page scripts can reach this open shadow root.
     if (!event.isTrusted || busy || !current) return;
+    if (typeof choice !== "string") choice = "";
     busy = true;
     if (panelOpen) closePanel();
+    if (menuOpen) closeMenu();
     setState("busy", youtube() ? "正在连接电脑…" : "正在查找…");
     let result;
     try {
       result = await chrome.runtime.sendMessage({
-        type: "downloadVideo", frame: location.href, video: globalThis.ShiliuVideo.describeVideo(current),
+        type: "downloadVideo", frame: location.href, video: globalThis.ShiliuVideo.describeVideo(current), choice,
       });
     } catch {
       result = {ok: false, error: "扩展刚刚更新过，请刷新这个网页后再试。"};

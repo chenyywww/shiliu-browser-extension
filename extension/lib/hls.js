@@ -129,6 +129,7 @@
     if (!String(text).replace(/^[﻿ \r\n\t]+/, "").startsWith("#EXTM3U")) return {};
     const rows = lines(text);
     const master = rows.some((line) => line.startsWith("#EXT-X-STREAM-INF:"));
+    const variants = master ? listVariants(url, rows) : [];
     const children = [];
     if (master) {
       rows.forEach((line, index) => {
@@ -138,15 +139,38 @@
         if (resolved) children.push(resolved);
       });
     }
+    // Separate audio and subtitle playlists: parts of this master, not videos.
+    const tracks = [];
+    for (const line of rows) {
+      if (!line.startsWith("#EXT-X-MEDIA:")) continue;
+      const attr = attributes(line);
+      const type = unquote(attr.TYPE);
+      if ((type === "AUDIO" || type === "SUBTITLES") && attr.URI) tracks.push({url: absolute(unquote(attr.URI), url), type});
+    }
     let duration = 0;
     for (const line of rows) if (line.startsWith("#EXTINF:")) duration += extinf(line) ?? 0;
-    return {master, children, vod: !master && rows.includes("#EXT-X-ENDLIST"), duration, valid: true};
+    return {master, children, tracks, vod: !master && rows.includes("#EXT-X-ENDLIST"), duration, valid: true,
+      variants: variants.map(({width, height, bandwidth, audio, codecs}) => ({width, height, bandwidth, audio: Boolean(audio), codecs}))};
   }
 
   // Highest resolution, then bandwidth. When the variant names an audio group
   // with its own playlist (site_handlers/playerrecord.py::split_streams), also
   // return that rendition: DEFAULT=YES first, otherwise the first listed.
-  function selectVariant(url, rows) {
+  // With `choice` ({height, bandwidth}), the matching version instead.
+  function selectVariant(url, rows, choice = null) {
+    const variants = listVariants(url, rows);
+    if (!variants.length) return null;
+    if (choice && (choice.height || choice.bandwidth)) {
+      const same = variants.filter((v) => v.height === (choice.height || 0))
+        .sort((a, b) => Math.abs(a.bandwidth - (choice.bandwidth || 0)) - Math.abs(b.bandwidth - (choice.bandwidth || 0)));
+      if (same.length) return same[0];
+      const lower = choice.height && variants.find((v) => v.height && v.height <= choice.height);
+      if (lower) return lower;
+    }
+    return variants[0];
+  }
+
+  function listVariants(url, rows) {
     const groups = new Map();
     for (const line of rows) {
       if (!line.startsWith("#EXT-X-MEDIA:")) continue;
@@ -165,10 +189,12 @@
       if (!location) return;
       const renditions = groups.get(unquote(attr.AUDIO)) || [];
       const audio = (renditions.find((item) => item.preferred) || renditions[0] || {}).url || null;
-      variants.push({rank: [width * height, parseInt(attr.BANDWIDTH || "0", 10) || 0], url: absolute(location, url), width, height, audio});
+      const bandwidth = parseInt(attr.BANDWIDTH || "0", 10) || 0;
+      variants.push({rank: [width * height, bandwidth], url: absolute(location, url), width, height, bandwidth, audio,
+        codecs: unquote(attr.CODECS)});
     });
     variants.sort((a, b) => (b.rank[0] - a.rank[0]) || (b.rank[1] - a.rank[1]));
-    return variants[0] || null;
+    return variants;
   }
 
   function parseRange(value, previousEnd) {
@@ -268,8 +294,22 @@
     throw new Error("分段中未找到可识别的视频数据，可能链接已失效或格式不同。");
   }
 
+  // Does a TS segment carry a video stream (a PES with stream_id 0xE0-0xEF)?
+  // mux.js only reads H.264: for H.265 it silently returns the audio alone.
+  function tsHasVideo(payload) {
+    for (let at = 0; at + 188 <= payload.length; at += 188) {
+      if (payload[at] !== 0x47 || !(payload[at + 1] & 0x40)) continue; // not a PES start
+      const control = (payload[at + 3] >> 4) & 3;
+      if (!(control & 1)) continue; // no payload
+      const start = at + 4 + (control === 3 ? 1 + payload[at + 4] : 0);
+      if (start + 4 <= at + 188 && payload[start] === 0 && payload[start + 1] === 0 && payload[start + 2] === 1 &&
+          (payload[start + 3] & 0xf0) === 0xe0) return true;
+    }
+    return false;
+  }
+
   globalThis.ShiliuHLS = {
     decodeJsString, unpackScripts, playerCandidates, lines, attributes, hlsMetadata,
-    selectVariant, mediaEntries, cleanSegment, absolute,
+    selectVariant, mediaEntries, cleanSegment, absolute, tsHasVideo,
   };
 })();

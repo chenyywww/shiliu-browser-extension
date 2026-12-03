@@ -38,6 +38,8 @@ button.link { border: 0; background: none; color: var(--accent); padding: 6px 2p
 .candidate-main { flex: 1; min-width: 0; }
 .candidate-title { font-weight: 560; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .url { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.candidate select { font: inherit; max-width: 120px; padding: 4px 6px; border-radius: 7px; border: 1px solid var(--line);
+  background: var(--card); color: var(--text); }
 
 /* downloader */
 body.downloader main { max-width: 760px; margin: 32px auto; padding: 0 20px; }
