@@ -3,6 +3,7 @@
 // ThreadPoolExecutor + FFmpeg with fetch + a promise pool + mux.js.
 const HLS = globalThis.ShiliuHLS;
 const MP4 = globalThis.ShiliuMP4;
+const DASH = globalThis.ShiliuDASH;
 const $ = (selector) => document.querySelector(selector);
 const CONCURRENCY = 6;
 const BLOB_CHUNK = 32 * 1024 * 1024;
@@ -57,7 +58,7 @@ function render() {
     if (job.status === "done" && job.downloadId) actions.push(`<button data-action="show" data-id="${job.id}">打开所在文件夹</button>`);
     return `<li class="job" data-id="${job.id}" data-status="${job.status}" data-output="${escapeHTML(job.output || "")}">
       <div class="job-head"><div class="job-title">${escapeHTML(job.title || hostOf(job.pageUrl) || job.url)}</div>
-        <span class="job-status">${labels[job.status] || job.status}${{hls: " · HLS", split: " · DASH"}[job.kind] || ""}</span></div>
+        <span class="job-status">${labels[job.status] || job.status}${{hls: " · HLS", split: " · DASH", dash: " · DASH"}[job.kind] || ""}</span></div>
       <div class="bar"><div style="width:${percent}%"></div></div>
       <div class="job-foot"><span class="muted small">${escapeHTML(detail)}</span><span class="job-actions">${actions.join("")}</span></div>
       ${job.error ? `<div class="job-error small">${escapeHTML(job.error)}</div>` : ""}
@@ -565,6 +566,88 @@ async function downloadSplit(job, signal) {
   return {blob: sink.blob(init, "video/mp4"), ext: ".mp4", duration, verify: true};
 }
 
+// ---- DASH (MPD) ---------------------------------------------------------
+// Generic MPD streams: segmented (SegmentTemplate / SegmentList) or one file
+// per track (SegmentBase). Video and audio are merged into one MP4, which
+// the MPD-only approach of downloading tracks separately cannot give.
+
+// One track as fMP4 fragments; `report(fraction)` gives this track's progress.
+async function readDashTrack(rep, signal, meter, report, handlers) {
+  const reader = new MP4.FragmentReader(handlers);
+  if (rep.file) {
+    // Single file: read in closed ranges like B站, which some CDNs require.
+    const track = await openRanged([rep.file], signal, meter, await rangeChunkSize());
+    reader.feed(track.first);
+    let received = track.first.length;
+    track.first = null;
+    report(received / track.total);
+    for await (const bytes of rangedRest(track, signal, meter)) {
+      reader.feed(bytes);
+      received += bytes.length;
+      report(received / track.total);
+    }
+    reader.end();
+    return;
+  }
+  if (rep.init) reader.feed(await fetchBytes(rep.init.url, {signal, range: rep.init.range}));
+  const total = rep.segments.length;
+  let done = 0;
+  await fetchOrdered(rep.segments, {
+    signal, decrypt: null, meter,
+    progress: () => { done++; report(done / total); },
+    deliver: (data, index) => {
+      reader.startFile(rep.segments[index].range?.start ?? 0);
+      reader.feed(data);
+    },
+  });
+  reader.end();
+}
+
+async function downloadDash(job, signal) {
+  const meter = new Meter(job);
+  await update(job, {message: "读取 MPD 清单"}, false);
+  const mpd = DASH.parseMPD(await fetchText(job.url, signal), job.url);
+  const {video, audio} = DASH.pickTracks(mpd);
+  const label = video.height ? ` · ${video.height}p` : "";
+  await update(job, {message: `DASH${label}${audio ? " · 视频 + 音轨" : " · 仅视频"}`, expectedDuration: mpd.duration}, false);
+  // Audio is small and read first; its share of the progress bar is small too.
+  const audioShare = audio ? 0.15 : 0;
+  const draw = (base, share) => (fraction) => meter.draw(false, {fraction: Math.min(0.999, base + share * fraction)});
+
+  const sink = new Sink();
+  let init;
+  if (audio) {
+    let audioInit = null;
+    const audioFragments = [];
+    await readDashTrack(audio, signal, meter, draw(0, audioShare), {
+      onInit: (bytes) => { audioInit = bytes; },
+      onFragment: (fragment) => audioFragments.push(fragment),
+    });
+    if (!audioInit || !audioFragments.length) throw new Error("音轨没有可用的数据。");
+    const writer = interleaver(sink, audioFragments, audioInit);
+    let videoInit = null;
+    await readDashTrack(video, signal, meter, draw(audioShare, 1 - audioShare), {
+      onInit: (bytes) => { videoInit = bytes; },
+      onFragment: (fragment) => writer.video(fragment, videoInit),
+    });
+    init = writer.finish();
+  } else {
+    // Video only: copy fragments, renumbered, without per-file indexes.
+    const sequence = {next: 1};
+    await readDashTrack(video, signal, meter, draw(0, 1), {
+      onInit: (bytes) => { init = bytes; },
+      onFragment: (fragment) => {
+        const result = MP4.rewriteFragment(fragment.bytes, {sequence, outOffset: init.length + sink.size, sourceOffset: fragment.source});
+        for (const part of result.parts) sink.push(part);
+      },
+    });
+    if (!init) throw new Error("视频轨没有可用的数据。");
+  }
+  meter.draw(true, {fraction: 1});
+  MP4.setDuration(init, mpd.duration);
+  return {blob: sink.blob(init, "video/mp4"), ext: ".mp4", duration: mpd.duration, verify: true};
+}
+
 // ---- single file --------------------------------------------------------
 
 function fileResult(job, sink, type, url) {
@@ -697,7 +780,7 @@ async function runJob(job) {
   await update(job, {status: "running", message: "准备", error: "", progress: {fraction: 0}});
   try {
     await applyHeaderRule(job);
-    const run = {hls: downloadHls, split: downloadSplit}[job.kind] || downloadFile;
+    const run = {hls: downloadHls, split: downloadSplit, dash: downloadDash}[job.kind] || downloadFile;
     const result = await run(job, controller.signal);
     const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, "");
     const filename = safeName(job.title, `video_${hostOf(job.pageUrl) || "web"}_${stamp}`) + result.ext;

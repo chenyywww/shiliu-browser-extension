@@ -56,7 +56,7 @@ function render(data, tabId) {
   $("#candidates").innerHTML = items.map((item, index) => {
     const meta = [kindLabel[item.kind] || item.kind, item.quality,
       clock(item.manifest?.duration || item.duration), bytes(item.size)].filter(Boolean).join(" · ");
-    const canSave = item.kind === "hls" || item.kind === "file" || item.kind === "split";
+    const canSave = ["hls", "file", "split", "dash"].includes(item.kind);
     return `<li class="candidate ${index === 0 ? "best" : ""}" data-kind="${item.kind}">
       <div class="candidate-main">
         <div class="candidate-title">${index === 0 ? '<span class="tag good">推荐</span>' : ""}${escapeHTML(item.title ? item.title.slice(0, 60) : shortUrl(item.url))}</div>

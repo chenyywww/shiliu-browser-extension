@@ -70,6 +70,22 @@ YouTube 页面上，按钮显示为"交给电脑下载"。主播放器交出当�
 - **TS 分段**：先去掉分段前面的伪装数据，再用 mux.js 转成分片 MP4。mux.js 读不了的编码（例如 HEVC），原样保存为 `.ts` 文件。
 - **独立音轨**：两条轨道各自转成分片 MP4 的片段，再合并成一个文件，见下文"合并"。
 
+### 标准 DASH（`.mpd`）
+
+`lib/dash.js` 解析 MPD，`downloader.js::downloadDash` 下载并合并。
+
+- **来源**：解析器改编自 [Open Video Downloader](https://github.com/cdnewl/OpenVideoDownloader)（MIT），文件开头注明了出处。改动如下：
+  - 支持只写了字节范围（`mediaRange`）、没有单独文件地址的分段列表，以及 `Initialization@range`。原实现会把这类轨道整条丢掉。
+  - 分段模板按属性逐个继承。原实现中，Representation 一级的模板会把 AdaptationSet 一级的属性覆盖成空值。
+  - 支持时间线里的 `r="-1"`，表示一直重复到片段结束。
+  - 直播、多段（多个 Period）、DRM 加密的 MPD 明确拒绝，并给出提示。
+- **选择轨道**：视频按分辨率、编码（H.264 → HEVC → AV1）、码率选择；音轨优先选 AAC，再按码率选。只有 WebM 格式的 MPD 暂不支持，因为合并功能目前只处理 MP4。
+- **三种写法**：
+  - 分段模板、分段列表：先下载初始化段，再按顺序并发下载各分段。每个分段送入 `FragmentReader` 前调用 `startFile()`，告诉它新文件从哪里开始，保证数据偏移正确。
+  - 单文件（`SegmentBase`）：和 B站一样按闭区间分块读取。
+- **合并**：沿用 HLS 独立音轨和 B站的合并方式，音轨先下载，再按时间插到视频片段之间。原实现做不到这一步，只能把视频和音轨分别存成两个文件。
+- **只有视频轨的 MPD**：直接重排片段编号后输出。
+
 ### B站 DASH
 
 - **选择版本**：画质编号最高的；同画质下按 H.264、HEVC、AV1 的顺序选，兼容性最好；音轨取码率最高的。这部分对应 yt-dlp 的 `bilibili.py::extract_formats`。
@@ -107,4 +123,5 @@ YouTube 页面上，按钮显示为"交给电脑下载"。主播放器交出当�
 - 保存文件：Safari 不支持 `chrome.downloads`，`downloader.js::saveBlob` 需要改成 Safari 支持的保存方式。
 - 识别媒体：主要靠 `hook.js` 拦截请求和读取网页数据，`webRequest` 只是辅助，因为 iOS 上的 `webRequest` 能力有限。
 - 改写请求头：要确认 Safari 对 `declarativeNetRequest` 改写 Referer 和 Origin 的支持程度。
+- MPD 解析：依赖 `DOMParser`，所以放在下载任务页里运行；service worker 里没有 `DOMParser`。
 - 内存：iOS 对扩展的内存限制更严。合并时音轨会完整放在内存里，长视频需要验证是否撑得住。

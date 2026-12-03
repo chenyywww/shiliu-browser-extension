@@ -270,6 +270,13 @@
       }
     }
 
+    // The next bytes come from another file (a separate DASH segment) that
+    // starts at `offset` within its own source; keeps fragment offsets right.
+    startFile(offset = 0) {
+      if (this.buffered) throw new Error("上一个分段没有完整下载。");
+      this.position = offset;
+    }
+
     end() {
       if (this.buffered) {
         const header = this.peek(8);

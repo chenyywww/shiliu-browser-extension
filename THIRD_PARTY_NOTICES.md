@@ -12,6 +12,36 @@ The MIT license in `LICENSE` covers this project's own code. Bundled third-party
 - License / 许可: Apache License 2.0, full text in `extension/vendor/mux.js.LICENSE`
 - Use / 用途: converting MPEG-TS segments to fragmented MP4 in the browser / 在浏览器内把 TS 分段转换为分片 MP4
 
+## Open Video Downloader (MPD parser)
+
+- File / 文件: `extension/lib/dash.js` (adapted, with changes listed in the file header / 改编，改动见文件开头)
+- Project / 项目: https://github.com/cdnewl/OpenVideoDownloader
+- License / 许可: MIT
+
+```
+MIT License
+
+Copyright (c) 2026 Open Video Downloader contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## Reference implementations / 参考实现
 
 Parts of the site handling follow the behaviour of [shiliu-downloader](https://github.com/chenyywww/shiliu-downloader) (MIT) and of the Bilibili extractor in [yt-dlp](https://github.com/yt-dlp/yt-dlp) (Unlicense). No code from yt-dlp is included; the format-selection rules were re-implemented in JavaScript.

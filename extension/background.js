@@ -153,7 +153,6 @@ async function openDownloader() {
 const cleanTitle = (title) => title.replace(/_哔哩哔哩_bilibili$|\s*[-–|]\s*(YouTube|哔哩哔哩|bilibili)$/i, "").trim();
 
 async function queueItem(tabId, item) {
-  if (item.kind === "dash") throw new Error("这个视频是 DASH 格式（音视频分开），扩展暂不支持。可以交给电脑上的拾流。");
   const tab = await chrome.tabs.get(tabId);
   const id = crypto.randomUUID();
   const job = {

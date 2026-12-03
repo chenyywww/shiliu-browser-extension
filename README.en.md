@@ -7,7 +7,7 @@ Detection, downloading, decryption and audio/video merging all happen inside the
 
 This is the companion extension to [shiliu-downloader](https://github.com/chenyywww/shiliu-downloader), developed and released separately. For sites the extension does not handle (such as YouTube), it hands the video over to the desktop app.
 
-> Version 0.1.0 targets Chrome / Edge (Manifest V3). A Safari port (including iOS) is planned.
+> Version 0.2.0 targets Chrome / Edge (Manifest V3). A Safari port (including iOS) is planned.
 
 ## Features
 
@@ -18,6 +18,7 @@ This is the companion extension to [shiliu-downloader](https://github.com/chenyy
   - HLS, including AES-128, fMP4 segments (`EXT-X-MAP`), byte-range segments and segments disguised with a prefix.
   - HLS with a separate audio rendition, merged into one file.
   - Bilibili DASH (`.m4s` pairs): top quality, H.264 preferred.
+  - Standard `.mpd` DASH: SegmentTemplate (with or without a timeline), SegmentList (including byte ranges of one file) and SegmentBase; video and audio merged into one MP4.
 - **MP4 output**: TS segments are converted to MP4 in the browser and the real duration is written into the file. Before saving, the browser reads the result and checks its duration; if it does not match, saving stops so you never keep a truncated video.
 - **Popup fallback**: lists every detected address so you can pick one manually.
 - **Hand-off**: opens the local shiliu workbench (`http://127.0.0.1:8765/#url=…`). You confirm the task there; the extension never bypasses the workbench's checks.
@@ -32,7 +33,8 @@ This is the companion extension to [shiliu-downloader](https://github.com/chenyy
 | Bilibili | Playback data (`__playinfo__` or the `playurl` API); byte-range reads; backup servers on refusal | Real site |
 | Douyin | Work data matched by work id | Constructed test data only |
 | YouTube | Hand-off to desktop shiliu (yt-dlp) | Simulated locally |
-| Generic `.mpd` DASH, live streams, DRM | Not supported | — |
+| Standard `.mpd` DASH | Parse the manifest, pick top video (H.264 first) and best audio, merge into one MP4 | Five locally generated layouts |
+| Live streams, DRM, multi-Period MPDs, WebM-only MPDs | Not supported | — |
 
 ## Install (developer mode)
 

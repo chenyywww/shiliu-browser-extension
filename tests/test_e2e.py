@@ -96,6 +96,70 @@ class WorkbenchStub(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+MPD_PARSER_CHECKS = r"""() => {
+  const D = globalThis.ShiliuDASH;
+  const failures = [];
+  const check = (name, fn) => { try { fn(); } catch (e) { failures.push(name + ": " + e.message); } };
+  const eq = (a, b) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(JSON.stringify(a) + " != " + JSON.stringify(b)); };
+  const throws = (fn, pattern) => { try { fn(); } catch (e) { if (pattern.test(e.message)) return; throw new Error("wrong error: " + e.message); } throw new Error("no error"); };
+  const mpd = (body, attrs = 'type="static" mediaPresentationDuration="PT8S"') =>
+    `<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" ${attrs}><BaseURL>https://cdn.test/v/</BaseURL>${body}</MPD>`;
+  const url = "https://site.test/play/manifest.mpd";
+
+  check("inherited template refined per representation", () => {
+    const m = D.parseMPD(mpd(`<Period><AdaptationSet contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" media="$RepresentationID$/$Number%03d$.m4s" initialization="$RepresentationID$/init.mp4">
+        <SegmentTimeline><S t="0" d="2000" r="3"/></SegmentTimeline></SegmentTemplate>
+      <Representation id="hd" bandwidth="9" height="720" codecs="avc1.64001f"><SegmentTemplate startNumber="5"/></Representation>
+    </AdaptationSet></Period>`), url);
+    const rep = m.adaptations[0].representations[0];
+    eq(rep.init.url, "https://cdn.test/v/hd/init.mp4");
+    eq(rep.segments.map((s) => s.url.split("/").pop()), ["005.m4s", "006.m4s", "007.m4s", "008.m4s"]);
+  });
+  check("SegmentList byte ranges of the BaseURL file", () => {
+    const m = D.parseMPD(mpd(`<Period><AdaptationSet contentType="audio"><Representation id="a" mimeType="audio/mp4" bandwidth="1">
+      <BaseURL>a.mp4</BaseURL><SegmentList><Initialization range="0-99"/>
+      <SegmentURL mediaRange="100-199"/><SegmentURL mediaRange="200-299"/></SegmentList></Representation></AdaptationSet></Period>`), url);
+    const rep = m.adaptations[0].representations[0];
+    eq(rep.init, {url: "https://cdn.test/v/a.mp4", range: {start: 0, end: 99}});
+    eq(rep.segments, [{url: "https://cdn.test/v/a.mp4", range: {start: 100, end: 199}}, {url: "https://cdn.test/v/a.mp4", range: {start: 200, end: 299}}]);
+  });
+  check("timeline r=-1 repeats to the end of the Period", () => {
+    const m = D.parseMPD(mpd(`<Period><AdaptationSet contentType="video" mimeType="video/mp4"><Representation id="v" bandwidth="1">
+      <SegmentTemplate timescale="10" media="$Time$.m4s"><SegmentTimeline><S t="0" d="20" r="-1"/></SegmentTimeline></SegmentTemplate>
+      </Representation></AdaptationSet></Period>`), url);
+    eq(m.adaptations[0].representations[0].segments.map((s) => s.url.split("/").pop()), ["0.m4s", "20.m4s", "40.m4s", "60.m4s"]);
+  });
+  check("SegmentBase is one file per track", () => {
+    const m = D.parseMPD(mpd(`<Period><AdaptationSet contentType="video" mimeType="video/mp4"><Representation id="v" bandwidth="1">
+      <BaseURL>whole.mp4</BaseURL><SegmentBase indexRange="10-20"/></Representation></AdaptationSet></Period>`), url);
+    eq(m.adaptations[0].representations[0].file, "https://cdn.test/v/whole.mp4");
+  });
+  const two = (video) => mpd(`<Period><AdaptationSet contentType="video">${video}</AdaptationSet>
+    <AdaptationSet contentType="audio"><Representation id="lo" mimeType="audio/mp4" codecs="mp4a.40.5" bandwidth="1"><BaseURL>lo.mp4</BaseURL></Representation>
+    <Representation id="hi" mimeType="audio/mp4" codecs="mp4a.40.2" bandwidth="9"><BaseURL>hi.mp4</BaseURL></Representation></AdaptationSet></Period>`);
+  check("H.264 preferred at the same height; best audio", () => {
+    const {video, audio} = D.pickTracks(D.parseMPD(two(`
+      <Representation id="hevc" mimeType="video/mp4" codecs="hvc1.1.6" height="1080" bandwidth="5"><BaseURL>h.mp4</BaseURL></Representation>
+      <Representation id="avc" mimeType="video/mp4" codecs="avc1.640028" height="1080" bandwidth="4"><BaseURL>a.mp4</BaseURL></Representation>
+      <Representation id="low" mimeType="video/mp4" codecs="avc1.64001e" height="480" bandwidth="9"><BaseURL>l.mp4</BaseURL></Representation>`), url));
+    eq([video.id, audio.id], ["avc", "hi"]);
+  });
+  check("WebM-only refused", () => throws(() => D.pickTracks(D.parseMPD(two(
+    `<Representation id="w" mimeType="video/webm" codecs="vp9" height="1080" bandwidth="1"><BaseURL>w.webm</BaseURL></Representation>`), url)), /WebM/));
+  check("DRM refused", () => throws(() => D.pickTracks(D.parseMPD(mpd(`<Period><AdaptationSet contentType="video" mimeType="video/mp4">
+    <ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"/>
+    <Representation id="v" bandwidth="1"><BaseURL>v.mp4</BaseURL></Representation></AdaptationSet></Period>`), url)), /DRM/));
+  check("live refused", () => throws(() => D.pickTracks(D.parseMPD(mpd(`<Period><AdaptationSet contentType="video" mimeType="video/mp4">
+    <Representation id="v" bandwidth="1"><BaseURL>v.mp4</BaseURL></Representation></AdaptationSet></Period>`, 'type="dynamic"'), url)), /直播/));
+  check("multi-Period refused", () => throws(() => D.pickTracks(D.parseMPD(mpd(
+    `<Period duration="PT4S"><AdaptationSet contentType="video" mimeType="video/mp4"><Representation id="v" bandwidth="1"><BaseURL>v.mp4</BaseURL></Representation></AdaptationSet></Period>
+     <Period duration="PT4S"><AdaptationSet contentType="video" mimeType="video/mp4"><Representation id="v" bandwidth="1"><BaseURL>v.mp4</BaseURL></Representation></AdaptationSet></Period>`), url)), /Period/));
+  check("durations", () => { eq(D.parseDuration("PT1H2M3.5S"), 3723.5); eq(D.parseDuration("P1DT1S"), 86401); eq(D.parseDuration("bad"), null); });
+  return failures.length ? failures.join("\n") : "ok";
+}"""
+
+
 def free_port():
     with socket.socket() as probe_socket:
         probe_socket.bind(("127.0.0.1", 0))
@@ -127,6 +191,30 @@ def bilibili_page(origin, title, inline):
 <script>document.querySelector('#player').src = URL.createObjectURL(new MediaSource());</script>{data}"""
 
 
+# A page whose player loads four MPD layouts (as fetch() requests).
+DASH_PAGE = """<!doctype html><meta charset="utf-8"><title>DASH 测试</title>
+<video width="480" height="270" style="background:#222"></video>
+<script>
+  for (const name of ['dash_tl', 'dash_num', 'dash_list', 'dash_base', 'dash_vonly'])
+    fetch('/media/' + name + '/manifest.mpd').then((r) => r.text());
+</script>"""
+
+# On-demand profile: one fragmented MP4 per track, described by SegmentBase.
+SEGMENT_BASE_MPD = """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT6S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">
+ <Period>
+  <AdaptationSet contentType="video" mimeType="video/mp4">
+   <Representation id="v" codecs="avc1.64000c" bandwidth="250000" width="320" height="180">
+    <BaseURL>video.mp4</BaseURL><SegmentBase indexRange="816-867"><Initialization range="0-815"/></SegmentBase>
+   </Representation>
+  </AdaptationSet>
+  <AdaptationSet contentType="audio" mimeType="audio/mp4">
+   <Representation id="a" codecs="mp4a.40.2" bandwidth="64000"><BaseURL>audio.mp4</BaseURL><SegmentBase/></Representation>
+  </AdaptationSet>
+ </Period>
+</MPD>"""
+
+
 def timeline_json(origin):
     def post(post_id, media_id, text, name):
         return {"rest_id": post_id, "legacy": {"full_text": text, "extended_entities": {"media": [{
@@ -147,7 +235,7 @@ class FixtureHandler(http.server.SimpleHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        pages = {"/page.html": PAGE, "/x.html": X_PAGE, "/mse.html": MSE_PAGE,
+        pages = {"/page.html": PAGE, "/x.html": X_PAGE, "/mse.html": MSE_PAGE, "/dash.html": DASH_PAGE,
                  "/bili_inline.html": bilibili_page(self.page_origin, "页面内数据", True),
                  "/bili_api.html": bilibili_page(self.page_origin, "接口数据", False)}
         apis = {"/i/api/graphql/": timeline_json, "/x/player/wbi/playurl": bilibili_playinfo}
@@ -179,7 +267,7 @@ class FixtureHandler(http.server.SimpleHTTPRequestHandler):
         if self.path.startswith("/media/bili/") and not re.fullmatch(r"bytes=\d+-\d+", requested):
             self.send_error(403, "Range required")
             return
-        if self.path.startswith(("/media/sep_cmaf/", "/media/bili/")) and requested.startswith("bytes="):
+        if self.path.startswith(("/media/sep_cmaf/", "/media/bili/", "/media/dash_")) and requested.startswith("bytes="):
             path = Path(self.translate_path(self.path))
             data = path.read_bytes()
             start, end = (int(value) for value in requested[6:].split("-"))
@@ -199,6 +287,8 @@ class FixtureHandler(http.server.SimpleHTTPRequestHandler):
     def guess_type(self, path):
         if str(path).endswith(".m3u8"):
             return "application/vnd.apple.mpegurl"
+        if str(path).endswith(".mpd"):
+            return "application/dash+xml"
         return super().guess_type(path)
 
 
@@ -285,6 +375,22 @@ class ExtensionTests(unittest.TestCase):
         ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=25:d=8", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "25",
                *dash, "lo.mpd", cwd=bili)
         (bili / "lo-stream0.mp4").rename(bili / "v32.m4s")
+        # Generic DASH: SegmentTemplate with a timeline, with $Number$ and a
+        # duration, SegmentList byte ranges of one file, and SegmentBase.
+        dash_args = ["-map", "0:v", "-map", "1:a", "-f", "dash", "-seg_duration", "2",
+                     "-adaptation_sets", "id=0,streams=v id=1,streams=a"]
+        for name, extra in (("dash_tl", ["-use_template", "1", "-use_timeline", "1"]),
+                            ("dash_num", ["-use_template", "1", "-use_timeline", "0"]),
+                            ("dash_list", ["-single_file", "1", "-use_template", "0", "-use_timeline", "0"])):
+            (media / name).mkdir()
+            ffmpeg(*source_args(6), *dash_args, *extra, "manifest.mpd", cwd=media / name)
+        (media / "dash_vonly").mkdir()
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=6", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "25",
+               "-f", "dash", "-seg_duration", "2", "manifest.mpd", cwd=media / "dash_vonly")
+        (media / "dash_base").mkdir()
+        shutil.copyfile(media / "dash_list" / "manifest-stream0.mp4", media / "dash_base" / "video.mp4")
+        shutil.copyfile(media / "dash_list" / "manifest-stream1.mp4", media / "dash_base" / "audio.mp4")
+        (media / "dash_base" / "manifest.mpd").write_text(SEGMENT_BASE_MPD, encoding="utf-8")
         ffmpeg(*source_args(5), "-movflags", "+faststart", str(media / "x111.mp4"))
         ffmpeg(*source_args(8), "-movflags", "+faststart", str(media / "x222.mp4"))
 
@@ -426,6 +532,61 @@ class ExtensionTests(unittest.TestCase):
                 self.assertEqual(results.pop("分片播放 · 本地测试"), [6])
                 self.assertEqual(results, {})
                 self.assertEqual(errors, [])
+            finally:
+                context.close()
+
+    def test_mpd_layouts_download_as_one_file_with_audio(self):
+        origin = FixtureHandler.page_origin
+        with sync_playwright() as playwright:
+            context, worker, extension_id = open_with_extension(playwright, self.work / "profile_dash", self.work / "downloads_dash")
+            try:
+                # Small range chunks: the single-file layouts are read in several pieces.
+                worker.evaluate("() => chrome.storage.local.set({rangeChunk: 65536})")
+                page = context.new_page()
+                page.goto(origin + "dash.html", wait_until="networkidle")
+                names = ("dash_tl", "dash_num", "dash_list", "dash_base", "dash_vonly")
+                for name in names:
+                    self.wait_for_capture(worker, origin + "dash.html", f"media/{name}/manifest.mpd")
+                tab_id = worker.evaluate("async (url) => (await chrome.tabs.query({url}))[0].id", origin + "dash.html")
+                popup = context.new_page()
+                popup.goto(f"chrome-extension://{extension_id}/popup.html?tabId={tab_id}")
+                downloader = None
+                for name in names:
+                    button = popup.locator(f'[data-save="{origin}media/{name}/manifest.mpd"]')
+                    if downloader is None:
+                        with context.expect_page() as opened:
+                            button.click()
+                        downloader = opened.value
+                    else:
+                        button.click()
+                try:
+                    # Wait for every job to finish (saved or not) before reading results.
+                    expect(downloader.locator('.job[data-status="queued"], .job[data-status="running"]')).to_have_count(0, timeout=90000)
+                    expect(downloader.locator('.job[data-status="done"]')).to_have_count(5)
+                except AssertionError:
+                    self.fail("\n\n".join(downloader.locator(".job").all_inner_texts()))
+                kinds = []
+                for output in downloader.locator(".job").evaluate_all("items => items.map(i => i.dataset.output)"):
+                    duration, streams = probe(output)
+                    kinds.append("+".join(sorted(streams)))
+                    self.assertLess(abs(duration - 6), 0.2, output)
+                    decoded = subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-i", output, "-f", "null", "-"],
+                                             capture_output=True, timeout=60)
+                    self.assertEqual(decoded.returncode, 0, decoded.stderr.decode("utf-8", "replace"))
+                # Four layouts merged with their audio; the video-only MPD stays video-only.
+                self.assertEqual(sorted(kinds), ["audio+video"] * 4 + ["video"])
+            finally:
+                context.close()
+
+    def test_mpd_parser_cases(self):
+        """Run in an extension page: the parser uses the browser's DOMParser."""
+        with sync_playwright() as playwright:
+            context, _, extension_id = open_with_extension(playwright, self.work / "profile_mpd", self.work / "downloads_mpd")
+            try:
+                page = context.new_page()
+                page.goto(f"chrome-extension://{extension_id}/downloader.html")
+                result = page.evaluate(MPD_PARSER_CHECKS)
+                self.assertEqual(result, "ok", result)
             finally:
                 context.close()
 
